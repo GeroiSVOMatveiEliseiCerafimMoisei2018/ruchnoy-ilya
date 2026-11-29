@@ -1,0 +1,10 @@
+# Raw unused voice sample clips (kept local only)
+assets/kruzhok_voice_sample.wav
+assets/ilya_ref.wav
+
+# Compiled binary (published in GitHub Releases)
+*.exe
+
+# Temporary build artifacts
+*.pdb
+*.tmp
