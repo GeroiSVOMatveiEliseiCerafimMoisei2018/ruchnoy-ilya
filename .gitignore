@@ -1,6 +1,8 @@
-# Raw unused voice sample clips (kept local only)
+# Local offline STT binaries & model (~200 MB, downloaded separately)
+stt/
+
+# Raw unused voice sample clip (kept local only)
 assets/kruzhok_voice_sample.wav
-assets/ilya_ref.wav
 
 # Compiled binary (published in GitHub Releases)
 *.exe
@@ -8,3 +10,4 @@ assets/ilya_ref.wav
 # Temporary build artifacts
 *.pdb
 *.tmp
+_winrt_test.*

@@ -9,6 +9,7 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
@@ -30,8 +31,11 @@ namespace RuchnoyIlya
         Idle,
         Walking,
         Talking,
+        Thinking,
+        SpeakingAi,
         Backflip,
         Parkour,
+        StealingIcon,
         Paused
     }
 
@@ -67,6 +71,16 @@ namespace RuchnoyIlya
         public byte[] AudioBytes { get; set; }
     }
 
+    public class DesktopIconInfo
+    {
+        public int Index { get; set; }
+        public string Name { get; set; }
+        public Rect BoundsDip { get; set; }
+        public Rect BoundsPx { get; set; }
+        public int ListX { get; set; }
+        public int ListY { get; set; }
+    }
+
     public static class DesktopIconReader
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -74,6 +88,20 @@ namespace RuchnoyIlya
         {
             public int X;
             public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LVITEM64
+        {
+            public uint mask;
+            public int iItem;
+            public int iSubItem;
+            public uint state;
+            public uint stateMask;
+            public IntPtr pszText;
+            public int cchTextMax;
+            public int iImage;
+            public IntPtr lParam;
         }
 
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -102,6 +130,15 @@ namespace RuchnoyIlya
         [DllImport("user32.dll")]
         private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
 
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        private static extern bool InvalidateRect(IntPtr hWnd, IntPtr lpRect, bool bErase);
+
+        [DllImport("user32.dll")]
+        private static extern bool UpdateWindow(IntPtr hWnd);
+
         [DllImport("kernel32.dll")]
         private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
 
@@ -120,8 +157,14 @@ namespace RuchnoyIlya
         [DllImport("kernel32.dll")]
         private static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, byte[] lpBuffer, uint nSize, out int lpNumberOfBytesRead);
 
+        private const int GWL_STYLE = -16;
+        private const int LVS_AUTOARRANGE = 0x0100;
         private const uint LVM_GETITEMCOUNT = 0x1004;
         private const uint LVM_GETITEMRECT = 0x100E;
+        private const uint LVM_SETITEMPOSITION = 0x100F;
+        private const uint LVM_GETITEMPOSITION = 0x1010;
+        private const uint LVM_SETITEMPOSITION32 = 0x1031;
+        private const uint LVM_GETITEMTEXTW = 0x1073;
         private const int LVIR_ICON = 1;
         private const uint PROCESS_VM_FLAGS = 0x0008 | 0x0010 | 0x0020;
 
@@ -132,72 +175,118 @@ namespace RuchnoyIlya
             return sb.ToString();
         }
 
-        private static IntPtr FindDesktopListView()
+        private static IntPtr FindListViewInside(IntPtr parent)
         {
-            IntPtr listView = IntPtr.Zero;
-
-            IntPtr progman = FindWindow("Progman", null);
-            if (progman != IntPtr.Zero)
+            if (parent == IntPtr.Zero) return IntPtr.Zero;
+            IntPtr found = IntPtr.Zero;
+            EnumChildWindows(parent, (child, _) =>
             {
-                EnumChildWindows(progman, (child, _) =>
+                if (GetWinClass(child) == "SysListView32")
                 {
-                    if (GetWinClass(child) == "SysListView32")
-                    {
-                        listView = child;
-                        return false;
-                    }
-                    return true;
-                }, IntPtr.Zero);
-            }
+                    found = child;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
 
-            if (listView != IntPtr.Zero)
-                return listView;
+        public static IntPtr FindDesktopListView()
+        {
+            IntPtr progman = FindWindow("Progman", null);
+            IntPtr lv = FindListViewInside(progman);
+            if (lv != IntPtr.Zero) return lv;
 
             EnumWindows((top, _) =>
             {
                 string cls = GetWinClass(top);
                 if (cls == "WorkerW" || cls == "Progman")
                 {
-                    IntPtr defView = FindWindowEx(top, IntPtr.Zero, "SHELLDLL_DefView", null);
-                    if (defView != IntPtr.Zero)
+                    IntPtr defView = IntPtr.Zero;
+                    EnumChildWindows(top, (child, __) =>
                     {
-                        IntPtr lv = FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
-                        if (lv != IntPtr.Zero)
+                        if (GetWinClass(child) == "SHELLDLL_DefView")
                         {
-                            listView = lv;
+                            defView = child;
                             return false;
                         }
+                        return true;
+                    }, IntPtr.Zero);
+
+                    if (defView != IntPtr.Zero)
+                    {
+                        lv = FindListViewInside(defView);
+                        if (lv != IntPtr.Zero) return false;
                     }
                 }
                 return true;
             }, IntPtr.Zero);
 
-            return listView;
+            if (lv != IntPtr.Zero) return lv;
+
+            try
+            {
+                Type swType = Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39"));
+                if (swType != null)
+                {
+                    object sw = Activator.CreateInstance(swType);
+                    object[] args = new object[] { Type.Missing, Type.Missing, 8, 0, 1 };
+                    var pm = new ParameterModifier(5);
+                    pm[3] = true;
+                    sw.GetType().InvokeMember("FindWindowSW", BindingFlags.InvokeMethod, null, sw, args, new[] { pm }, null, null);
+                    int shellHwnd = Convert.ToInt32(args[3]);
+                    if (shellHwnd != 0)
+                        lv = FindListViewInside((IntPtr)shellHwnd);
+                }
+            }
+            catch { }
+
+            return lv;
         }
 
-        public static List<Rect> GetDesktopIconRects(Visual visual)
+        public static bool IsAutoArrangeEnabled(IntPtr lv)
         {
-            var result = new List<Rect>();
+            if (lv == IntPtr.Zero) return false;
+            int style = GetWindowLong(lv, GWL_STYLE);
+            return (style & LVS_AUTOARRANGE) != 0;
+        }
+
+        public static List<DesktopIconInfo> GetDesktopIcons(Visual visual, out string diagReason)
+        {
+            diagReason = null;
+            var result = new List<DesktopIconInfo>();
+
             try
             {
                 IntPtr lv = FindDesktopListView();
                 if (lv == IntPtr.Zero)
+                {
+                    diagReason = "Не найдено окно рабочего стола (SysListView32).";
                     return result;
+                }
 
                 int count = (int)SendMessage(lv, LVM_GETITEMCOUNT, IntPtr.Zero, IntPtr.Zero);
                 if (count <= 0)
+                {
+                    diagReason = "На рабочем столе сейчас 0 значков.";
                     return result;
+                }
 
                 uint pid;
                 GetWindowThreadProcessId(lv, out pid);
                 IntPtr hProc = OpenProcess(PROCESS_VM_FLAGS, false, pid);
                 if (hProc == IntPtr.Zero)
+                {
+                    diagReason = "Нет доступа к процессу Explorer (" + Marshal.GetLastWin32Error() + ").";
                     return result;
+                }
 
-                IntPtr remoteMem = VirtualAllocEx(hProc, IntPtr.Zero, 16, 0x1000 | 0x2000, 0x04);
+                // 4096-byte remote buffer: [0..15]=RECT, [16..23]=POINT, [64..191]=LVITEM, [256..1023]=text buffer
+                IntPtr remoteMem = VirtualAllocEx(hProc, IntPtr.Zero, 4096, 0x1000 | 0x2000, 0x04);
                 if (remoteMem == IntPtr.Zero)
                 {
                     CloseHandle(hProc);
+                    diagReason = "Не удалось выделить память в Explorer.";
                     return result;
                 }
 
@@ -212,41 +301,103 @@ namespace RuchnoyIlya
 
                 try
                 {
-                    int limit = Math.Min(count, 120);
-                    byte[] inBuf = new byte[16];
-                    byte[] outBuf = new byte[16];
+                    int limit = Math.Min(count, 160);
+                    byte[] rectIn = new byte[16];
+                    byte[] rectOut = new byte[16];
+                    byte[] ptOut = new byte[8];
+                    byte[] textBuf = new byte[512];
+                    int lvItemSize = Marshal.SizeOf(typeof(LVITEM64));
+                    byte[] lvItemBytes = new byte[lvItemSize];
+
+                    IntPtr remoteRect = remoteMem;
+                    IntPtr remotePt = IntPtr.Add(remoteMem, 16);
+                    IntPtr remoteLvItem = IntPtr.Add(remoteMem, 64);
+                    IntPtr remoteText = IntPtr.Add(remoteMem, 256);
 
                     for (int i = 0; i < limit; i++)
                     {
-                        Array.Clear(inBuf, 0, 16);
-                        BitConverter.GetBytes(LVIR_ICON).CopyTo(inBuf, 0);
+                        Array.Clear(rectIn, 0, 16);
+                        BitConverter.GetBytes(LVIR_ICON).CopyTo(rectIn, 0);
 
                         int written;
-                        if (!WriteProcessMemory(hProc, remoteMem, inBuf, 16, out written))
+                        if (!WriteProcessMemory(hProc, remoteRect, rectIn, 16, out written))
                             continue;
 
-                        IntPtr ok = SendMessage(lv, LVM_GETITEMRECT, (IntPtr)i, remoteMem);
-                        if (ok == IntPtr.Zero)
+                        if (SendMessage(lv, LVM_GETITEMRECT, (IntPtr)i, remoteRect) == IntPtr.Zero)
                             continue;
 
                         int read;
-                        if (!ReadProcessMemory(hProc, remoteMem, outBuf, 16, out read))
+                        if (!ReadProcessMemory(hProc, remoteRect, rectOut, 16, out read))
                             continue;
 
-                        int lPx = BitConverter.ToInt32(outBuf, 0) + origin.X;
-                        int tPx = BitConverter.ToInt32(outBuf, 4) + origin.Y;
-                        int rPx = BitConverter.ToInt32(outBuf, 8) + origin.X;
-                        int bPx = BitConverter.ToInt32(outBuf, 12) + origin.Y;
+                        int posX = 0, posY = 0;
+                        if (SendMessage(lv, LVM_GETITEMPOSITION, (IntPtr)i, remotePt) != IntPtr.Zero &&
+                            ReadProcessMemory(hProc, remotePt, ptOut, 8, out read))
+                        {
+                            posX = BitConverter.ToInt32(ptOut, 0);
+                            posY = BitConverter.ToInt32(ptOut, 4);
+                        }
+                        else
+                        {
+                            posX = BitConverter.ToInt32(rectOut, 0);
+                            posY = BitConverter.ToInt32(rectOut, 4);
+                        }
+
+                        // Skip already hidden/offscreen icons
+                        if (posX > 5000 || posY > 5000 || posX < -2000 || posY < -2000)
+                            continue;
+
+                        // Read icon name via LVM_GETITEMTEXTW
+                        string iconName = "Icon_" + i;
+                        var lvi = new LVITEM64
+                        {
+                            mask = 0x0001,
+                            iItem = i,
+                            iSubItem = 0,
+                            pszText = remoteText,
+                            cchTextMax = 250
+                        };
+                        IntPtr pLocal = Marshal.AllocHGlobal(lvItemSize);
+                        try
+                        {
+                            Marshal.StructureToPtr(lvi, pLocal, false);
+                            Marshal.Copy(pLocal, lvItemBytes, 0, lvItemSize);
+                        }
+                        finally { Marshal.FreeHGlobal(pLocal); }
+
+                        if (WriteProcessMemory(hProc, remoteLvItem, lvItemBytes, (uint)lvItemSize, out written))
+                        {
+                            int chars = (int)SendMessage(lv, LVM_GETITEMTEXTW, (IntPtr)i, remoteLvItem);
+                            if (chars > 0 && ReadProcessMemory(hProc, remoteText, textBuf, (uint)Math.Min(500, chars * 2), out read))
+                            {
+                                string parsed = Encoding.Unicode.GetString(textBuf, 0, Math.Min(read, chars * 2)).TrimEnd('\0');
+                                if (!string.IsNullOrWhiteSpace(parsed))
+                                    iconName = parsed;
+                            }
+                        }
+
+                        int lPx = BitConverter.ToInt32(rectOut, 0) + origin.X;
+                        int tPx = BitConverter.ToInt32(rectOut, 4) + origin.Y;
+                        int rPx = BitConverter.ToInt32(rectOut, 8) + origin.X;
+                        int bPx = BitConverter.ToInt32(rectOut, 12) + origin.Y;
 
                         Point tl = fromDevice.Transform(new Point(lPx, tPx));
                         Point br = fromDevice.Transform(new Point(rPx, bPx));
 
                         double w = br.X - tl.X;
                         double h = br.Y - tl.Y;
-                        if (w >= 16 && h >= 16 && tl.X >= workArea.Left - 20 && br.X <= workArea.Right + 20
-                            && tl.Y >= workArea.Top + 10 && br.Y <= workArea.Bottom)
+                        if (w >= 12 && h >= 12 && tl.X >= workArea.Left - 24 && br.X <= workArea.Right + 24
+                            && tl.Y >= workArea.Top - 12 && br.Y <= workArea.Bottom + 12)
                         {
-                            result.Add(new Rect(tl.X, tl.Y, w, h));
+                            result.Add(new DesktopIconInfo
+                            {
+                                Index = i,
+                                Name = iconName,
+                                BoundsDip = new Rect(tl.X, tl.Y, w, h),
+                                BoundsPx = new Rect(lPx, tPx, rPx - lPx, bPx - tPx),
+                                ListX = posX,
+                                ListY = posY
+                            });
                         }
                     }
                 }
@@ -256,12 +407,120 @@ namespace RuchnoyIlya
                     CloseHandle(hProc);
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore inter-process read errors and fall back safely
+                diagReason = "Ошибка чтения иконок: " + ex.Message;
             }
 
+            if (result.Count == 0 && string.IsNullOrEmpty(diagReason))
+                diagReason = "Видимых иконок в области экрана не найдено.";
+
             return result;
+        }
+
+        public static List<Rect> GetDesktopIconRects(Visual visual)
+        {
+            string unused;
+            var icons = GetDesktopIcons(visual, out unused);
+            var rects = new List<Rect>(icons.Count);
+            foreach (var ic in icons) rects.Add(ic.BoundsDip);
+            return rects;
+        }
+
+        public static bool MoveIconByIndexOrName(int indexHint, string iconName, int targetX, int targetY)
+        {
+            IntPtr lv = FindDesktopListView();
+            if (lv == IntPtr.Zero) return false;
+
+            int count = (int)SendMessage(lv, LVM_GETITEMCOUNT, IntPtr.Zero, IntPtr.Zero);
+            if (count <= 0) return false;
+
+            uint pid;
+            GetWindowThreadProcessId(lv, out pid);
+            IntPtr hProc = OpenProcess(PROCESS_VM_FLAGS, false, pid);
+            if (hProc == IntPtr.Zero) return false;
+
+            IntPtr remoteMem = VirtualAllocEx(hProc, IntPtr.Zero, 1024, 0x1000 | 0x2000, 0x04);
+            if (remoteMem == IntPtr.Zero) { CloseHandle(hProc); return false; }
+
+            try
+            {
+                int targetIndex = (indexHint >= 0 && indexHint < count) ? indexHint : -1;
+
+                // Verify or search by name if needed
+                if (!string.IsNullOrEmpty(iconName))
+                {
+                    int lvItemSize = Marshal.SizeOf(typeof(LVITEM64));
+                    byte[] lvItemBytes = new byte[lvItemSize];
+                    byte[] textBuf = new byte[512];
+                    IntPtr remoteLvItem = IntPtr.Add(remoteMem, 64);
+                    IntPtr remoteText = IntPtr.Add(remoteMem, 256);
+
+                    Func<int, string> readName = (idx) =>
+                    {
+                        var lvi = new LVITEM64 { mask = 0x0001, iItem = idx, iSubItem = 0, pszText = remoteText, cchTextMax = 250 };
+                        IntPtr pLocal = Marshal.AllocHGlobal(lvItemSize);
+                        try { Marshal.StructureToPtr(lvi, pLocal, false); Marshal.Copy(pLocal, lvItemBytes, 0, lvItemSize); }
+                        finally { Marshal.FreeHGlobal(pLocal); }
+                        int w;
+                        if (WriteProcessMemory(hProc, remoteLvItem, lvItemBytes, (uint)lvItemSize, out w))
+                        {
+                            int chars = (int)SendMessage(lv, LVM_GETITEMTEXTW, (IntPtr)idx, remoteLvItem);
+                            int r;
+                            if (chars > 0 && ReadProcessMemory(hProc, remoteText, textBuf, (uint)Math.Min(500, chars * 2), out r))
+                                return Encoding.Unicode.GetString(textBuf, 0, Math.Min(r, chars * 2)).TrimEnd('\0');
+                        }
+                        return null;
+                    };
+
+                    if (targetIndex < 0 || readName(targetIndex) != iconName)
+                    {
+                        targetIndex = -1;
+                        for (int i = 0; i < Math.Min(count, 200); i++)
+                        {
+                            if (readName(i) == iconName) { targetIndex = i; break; }
+                        }
+                    }
+                }
+
+                if (targetIndex < 0) return false;
+
+                byte[] ptBytes = new byte[8];
+                BitConverter.GetBytes(targetX).CopyTo(ptBytes, 0);
+                BitConverter.GetBytes(targetY).CopyTo(ptBytes, 4);
+                int written;
+                WriteProcessMemory(hProc, remoteMem, ptBytes, 8, out written);
+
+                SendMessage(lv, LVM_SETITEMPOSITION32, (IntPtr)targetIndex, remoteMem);
+
+                // Verify if position changed; fallback to LVM_SETITEMPOSITION if needed
+                byte[] checkPt = new byte[8];
+                int readBytes;
+                if (SendMessage(lv, LVM_GETITEMPOSITION, (IntPtr)targetIndex, remoteMem) != IntPtr.Zero &&
+                    ReadProcessMemory(hProc, remoteMem, checkPt, 8, out readBytes))
+                {
+                    int actualX = BitConverter.ToInt32(checkPt, 0);
+                    int actualY = BitConverter.ToInt32(checkPt, 4);
+                    if (Math.Abs(actualX - targetX) > 20 || Math.Abs(actualY - targetY) > 20)
+                    {
+                        IntPtr lp = (IntPtr)(((targetY & 0xFFFF) << 16) | (targetX & 0xFFFF));
+                        SendMessage(lv, LVM_SETITEMPOSITION, (IntPtr)targetIndex, lp);
+                    }
+                }
+
+                InvalidateRect(lv, IntPtr.Zero, true);
+                UpdateWindow(lv);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                VirtualFreeEx(hProc, remoteMem, 0, 0x8000);
+                CloseHandle(hProc);
+            }
         }
     }
 
@@ -285,7 +544,7 @@ namespace RuchnoyIlya
         {
             string[] spriteKeys =
             {
-                "idle", "talk",
+                "idle", "talk", "think",
                 "walk_c1", "walk_p1", "walk_c2", "walk_p2",
                 "bf_crouch", "bf_launch", "bf_tuck", "bf_land",
                 "pk_sprint", "pk_vault", "pk_leap", "pk_land"
@@ -412,6 +671,8 @@ namespace RuchnoyIlya
 
         private WinForms.NotifyIcon _trayIcon;
         private WinForms.MenuItem _trayRemoveExtrasItem;
+        private WinForms.MenuItem _trayReturnIconsItem;
+        private WinForms.MenuItem _trayStealAutoItem;
         private WinForms.MenuItem _trayParkourAutoItem;
         private WinForms.MenuItem _trayBackflipAutoItem;
         private WinForms.MenuItem _trayPauseItem;
@@ -424,8 +685,14 @@ namespace RuchnoyIlya
         public bool IsPaused { get; private set; }
         public bool AutoBackflipEnabled { get; private set; }
         public bool AutoParkourEnabled { get; private set; }
+        public bool AutoStealIconsEnabled { get; private set; }
         public bool Topmost { get; private set; }
         public int PetCount { get { return _pets.Count; } }
+        public AppConfig Config { get; private set; }
+
+        private MicRecorder _recorder;
+        private volatile bool _isVoiceBusy;
+        private IlyaWindow _voiceOwner;
 
         public PetManager()
         {
@@ -433,10 +700,26 @@ namespace RuchnoyIlya
             IsPaused = false;
             AutoBackflipEnabled = true;
             AutoParkourEnabled = true;
+            AutoStealIconsEnabled = true;
             Topmost = true;
 
+            RestoreLeftoverPocketBackup();
+            Config = AppConfig.Load();
             _assets = new PetAssets();
             BuildTrayIcon();
+        }
+
+        private static void RestoreLeftoverPocketBackup()
+        {
+            var leftover = PocketBackupStore.LoadAndClear();
+            foreach (var item in leftover)
+            {
+                try
+                {
+                    DesktopShellHelper.MoveIcon(item.Index, item.IconName, item.OrigX, item.OrigY);
+                }
+                catch { }
+            }
         }
 
         private void BuildTrayIcon()
@@ -455,10 +738,22 @@ namespace RuchnoyIlya
             trayMenu.MenuItems.Add(_trayRemoveExtrasItem);
 
             trayMenu.MenuItems.Add("-");
+            trayMenu.MenuItems.Add("Голосовая команда (Ctrl+Alt+Space)", (s, e) => Dispatch(() => ToggleVoiceCommand(null)));
+            trayMenu.MenuItems.Add("Настройки ИИ (Gemini + голос)", (s, e) => Dispatch(OpenAiSettings));
+            trayMenu.MenuItems.Add("-");
             trayMenu.MenuItems.Add("Сказать случайную фразу", (s, e) => Dispatch(SayRandomFromAny));
             trayMenu.MenuItems.Add("Запаркурить по иконкам!", (s, e) => Dispatch(TriggerAllParkour));
             trayMenu.MenuItems.Add("Сделать сальто всем!", (s, e) => Dispatch(TriggerAllBackflip));
+            trayMenu.MenuItems.Add("Взять иконку в карман", (s, e) => Dispatch(TriggerStealIconAny));
+            _trayReturnIconsItem = new WinForms.MenuItem("Вытряхнуть иконки из кармана", (s, e) => Dispatch(ReturnAllPocketIcons));
+            trayMenu.MenuItems.Add(_trayReturnIconsItem);
             trayMenu.MenuItems.Add("-");
+
+            _trayStealAutoItem = new WinForms.MenuItem("Красть иконки сам (авто)", (s, e) => Dispatch(ToggleAutoStealAll))
+            {
+                Checked = true
+            };
+            trayMenu.MenuItems.Add(_trayStealAutoItem);
 
             _trayParkourAutoItem = new WinForms.MenuItem("Паркур по иконкам (авто)", (s, e) => Dispatch(ToggleAutoParkourAll))
             {
@@ -540,8 +835,10 @@ namespace RuchnoyIlya
         public void RemoveIlya(IlyaWindow win)
         {
             if (_pets.Count <= 1) return;
+            win.RestorePocketIcons(true);
             _pets.Remove(win);
             win.ClosePet();
+            SyncAllPocketBackups();
             SyncMenuStates();
         }
 
@@ -551,9 +848,11 @@ namespace RuchnoyIlya
             {
                 int lastIdx = _pets.Count - 1;
                 var win = _pets[lastIdx];
+                win.RestorePocketIcons(true);
                 _pets.RemoveAt(lastIdx);
                 win.ClosePet();
             }
+            SyncAllPocketBackups();
             SyncMenuStates();
         }
 
@@ -608,6 +907,46 @@ namespace RuchnoyIlya
             SyncMenuStates();
         }
 
+        public void ToggleAutoStealAll()
+        {
+            AutoStealIconsEnabled = !AutoStealIconsEnabled;
+            foreach (var pet in _pets)
+                pet.SetAutoSteal(AutoStealIconsEnabled);
+            SyncMenuStates();
+        }
+
+        public void TriggerStealIconAny()
+        {
+            if (_pets.Count == 0) return;
+            _pets[0].TriggerStealIcon(true);
+        }
+
+        public void ReturnAllPocketIcons()
+        {
+            int total = 0;
+            foreach (var pet in _pets)
+                total += pet.RestorePocketIcons(false);
+            SyncAllPocketBackups();
+            SyncMenuStates();
+            if (total > 0 && _pets.Count > 0)
+                _pets[0].ShowStatusBubble("Вернул иконки: " + total + "!", 2.5);
+        }
+
+        public void SyncAllPocketBackups()
+        {
+            var all = new List<PocketedIconEntry>();
+            foreach (var pet in _pets)
+                all.AddRange(pet.GetPocketEntries());
+            PocketBackupStore.Save(all);
+        }
+
+        public int GetTotalPocketCount()
+        {
+            int n = 0;
+            foreach (var pet in _pets) n += pet.PocketCount;
+            return n;
+        }
+
         public void ToggleTopmostAll()
         {
             Topmost = !Topmost;
@@ -626,7 +965,16 @@ namespace RuchnoyIlya
                     : "Ручной Илья";
             }
 
+            int pocketTotal = GetTotalPocketCount();
             if (_trayRemoveExtrasItem != null) _trayRemoveExtrasItem.Enabled = hasMultiple;
+            if (_trayReturnIconsItem != null)
+            {
+                _trayReturnIconsItem.Enabled = pocketTotal > 0;
+                _trayReturnIconsItem.Text = pocketTotal > 0
+                    ? "Вытряхнуть иконки из кармана (" + pocketTotal + ")"
+                    : "Вытряхнуть иконки из кармана";
+            }
+            if (_trayStealAutoItem != null) _trayStealAutoItem.Checked = AutoStealIconsEnabled;
             if (_trayParkourAutoItem != null) _trayParkourAutoItem.Checked = AutoParkourEnabled;
             if (_trayBackflipAutoItem != null) _trayBackflipAutoItem.Checked = AutoBackflipEnabled;
             if (_trayPauseItem != null) _trayPauseItem.Checked = IsPaused;
@@ -639,10 +987,133 @@ namespace RuchnoyIlya
                 pet.SyncContextMenuState();
         }
 
+        public Visual GetPrimaryVisual()
+        {
+            return _pets.Count > 0 ? (Visual)_pets[0] : null;
+        }
+
+        public void TriggerJumpToWindow(Rect winBounds)
+        {
+            if (_pets.Count == 0) return;
+            _pets[0].JumpToAppWindow(winBounds);
+        }
+
+        public void OpenAiSettings()
+        {
+            var dlg = new AiSettingsWindow(Config);
+            dlg.ShowDialog();
+        }
+
+        public void ToggleVoiceCommand(IlyaWindow preferredPet)
+        {
+            if (_recorder != null && _recorder.IsRecording)
+            {
+                _recorder.Stop();
+                return;
+            }
+
+            if (_isVoiceBusy || _pets.Count == 0)
+                return;
+
+            IlyaWindow pet = preferredPet ?? _pets[0];
+
+            if (string.IsNullOrWhiteSpace(Config.ApiKey))
+            {
+                pet.ShowStatusBubble("Сначала введи ключ Gemini API!", 3.5);
+                var dlg = new AiSettingsWindow(Config);
+                if (dlg.ShowDialog() != true || string.IsNullOrWhiteSpace(Config.ApiKey))
+                    return;
+            }
+
+            string sttDir, exeRel, modRel;
+            if (!WhisperStt.TryResolvePaths(Config, out sttDir, out exeRel, out modRel))
+            {
+                pet.ShowStatusBubble("Не найдена модель распознавания (stt)!", 4.0);
+                return;
+            }
+
+            _voiceOwner = pet;
+            _recorder = new MicRecorder();
+            _recorder.RecordingFinished += OnVoiceRecordingFinished;
+
+            string err;
+            if (!_recorder.Start(out err))
+            {
+                _recorder.Dispose();
+                _recorder = null;
+                pet.ShowStatusBubble(err ?? "Ошибка микрофона", 3.5);
+                return;
+            }
+
+            pet.ShowStatusBubble("Слушаю... говори!", 15.0);
+        }
+
+        private void OnVoiceRecordingFinished(byte[] wavBytes)
+        {
+            MicRecorder rec = _recorder;
+            _recorder = null;
+            if (rec != null)
+            {
+                try { rec.RecordingFinished -= OnVoiceRecordingFinished; } catch { }
+            }
+
+            IlyaWindow pet = _voiceOwner ?? (_pets.Count > 0 ? _pets[0] : null);
+            if (pet == null) return;
+
+            _isVoiceBusy = true;
+            Dispatch(() => pet.StartThinking());
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    string sttErr;
+                    string transcript = WhisperStt.TranscribeWav(wavBytes, Config, out sttErr);
+                    if (!string.IsNullOrEmpty(sttErr))
+                    {
+                        Dispatch(() => pet.ShowStatusBubble(sttErr, 4.0));
+                        return;
+                    }
+                    if (string.IsNullOrWhiteSpace(transcript))
+                    {
+                        RussianTts.SpeakAsync(
+                            "Я тебя не расслышал, повтори!",
+                            Config,
+                            () => Dispatch(() => pet.StartSpeakingAi()),
+                            () => Dispatch(() => pet.FinishSpeakingAi()));
+                        return;
+                    }
+
+                    string aiErr;
+                    string reply = GeminiAgent.RunCommand(transcript, Config, this, out aiErr);
+                    if (!string.IsNullOrEmpty(aiErr))
+                    {
+                        Dispatch(() => pet.ShowStatusBubble(aiErr, 4.5));
+                        return;
+                    }
+
+                    string finalReply = string.IsNullOrWhiteSpace(reply) ? "Готово!" : reply;
+                    RussianTts.SpeakAsync(
+                        finalReply,
+                        Config,
+                        () => Dispatch(() => pet.StartSpeakingAi()),
+                        () => Dispatch(() => pet.FinishSpeakingAi()));
+                }
+                finally
+                {
+                    _isVoiceBusy = false;
+                }
+            });
+        }
+
         public void ExitAll()
         {
             foreach (var pet in _pets)
+            {
+                pet.RestorePocketIcons(true);
                 pet.ClosePet();
+            }
+            PocketBackupStore.Save(null);
             _pets.Clear();
             Dispose();
             if (Application.Current != null)
@@ -651,6 +1122,11 @@ namespace RuchnoyIlya
 
         public void Dispose()
         {
+            if (_recorder != null)
+            {
+                _recorder.Dispose();
+                _recorder = null;
+            }
             if (_trayIcon != null)
             {
                 _trayIcon.Visible = false;
@@ -668,6 +1144,7 @@ namespace RuchnoyIlya
         [STAThread]
         public static void Main()
         {
+            System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072; // TLS 1.2
             bool createdNew;
             _singleInstanceMutex = new Mutex(true, "RuchnoyIlya_DesktopPet_Mutex_v1", out createdNew);
             if (!createdNew)
@@ -717,7 +1194,16 @@ namespace RuchnoyIlya
         private readonly PetManager _manager;
         private readonly PetAssets _assets;
         private readonly Random _rng;
+        private readonly bool _isPrimaryWindow;
         private int _lastPhraseIndex = -1;
+        private HwndSource _hwndSource;
+        private const int WM_HOTKEY = 0x0312;
+        private const int HOTKEY_ID = 9001;
+
+        [DllImport("user32.dll")]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll")]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
         private Image _spriteImage;
         private RotateTransform _spriteRotate;
@@ -728,9 +1214,16 @@ namespace RuchnoyIlya
         private Grid _bubbleContainer;
         private Border _bubbleBorder;
         private TextBlock _bubbleTextBlock;
+        private Grid _thoughtCloudContainer;
+        private TranslateTransform[] _thoughtDotTransforms;
+        private double _thinkElapsed;
+        private Border _pocketBadge;
+        private TextBlock _pocketBadgeText;
 
         private MenuItem _ctxRemoveThisItem;
         private MenuItem _ctxRemoveExtrasItem;
+        private MenuItem _ctxReturnIconsItem;
+        private MenuItem _ctxStealAutoItem;
         private MenuItem _ctxParkourAutoItem;
         private MenuItem _ctxPauseItem;
         private MenuItem _ctxBackflipAutoItem;
@@ -745,6 +1238,7 @@ namespace RuchnoyIlya
         private DateTime _lastAnimTime;
         private DateTime _nextBackflipTime;
         private DateTime _nextParkourTime;
+        private DateTime _nextStealTime;
         private int _walkStepIndex;
 
         private PetState _state = PetState.Idle;
@@ -753,6 +1247,7 @@ namespace RuchnoyIlya
         private bool _isUserPaused;
         private bool _autoBackflipEnabled;
         private bool _autoParkourEnabled;
+        private bool _autoStealEnabled;
         private double _scaleFactor;
         private double _targetX;
         private double _targetY;
@@ -777,21 +1272,36 @@ namespace RuchnoyIlya
         private double _pkSprintStartX;
         private double _pkSprintStartY;
 
+        // Pocket / Icon stealing & shake detection
+        private readonly List<PocketedIconEntry> _pocket = new List<PocketedIconEntry>();
+        private DesktopIconTarget _stealTarget;
+        private int _stealPhase;
+        private double _stealElapsed;
+        private double _shakeLastX;
+        private int _shakeDir;
+        private int _shakeReversals;
+        private DateTime _shakeWindowStart;
+
         private bool _isMouseDown;
         private bool _isDragging;
         private Point _dragStartScreenDip;
         private Point _windowStartPos;
 
+        public int PocketCount { get { return _pocket.Count; } }
+        public List<PocketedIconEntry> GetPocketEntries() { return new List<PocketedIconEntry>(_pocket); }
+
         public IlyaWindow(PetManager manager, PetAssets assets, int petId, bool isFirst, double? nearX, double? nearY)
         {
             _manager = manager;
             _assets = assets;
+            _isPrimaryWindow = isFirst;
             _rng = new Random(Environment.TickCount ^ (petId * 7919));
 
             _scaleFactor = manager.ScaleFactor;
             _isUserPaused = manager.IsPaused;
             _autoBackflipEnabled = manager.AutoBackflipEnabled;
             _autoParkourEnabled = manager.AutoParkourEnabled;
+            _autoStealEnabled = manager.AutoStealIconsEnabled;
 
             Title = "Ручной Илья";
             WindowStyle = WindowStyle.None;
@@ -816,11 +1326,34 @@ namespace RuchnoyIlya
             _stateUntilTime = now.AddSeconds(isFirst ? 0.8 : 0.2 + _rng.NextDouble() * 1.2);
             _nextBackflipTime = now.AddSeconds(isFirst ? BackflipIntervalSeconds : 2.5 + _rng.NextDouble() * 4.0);
             _nextParkourTime = now.AddSeconds(isFirst ? 7.5 : 4.0 + _rng.NextDouble() * 6.0);
+            _nextStealTime = now.AddSeconds(isFirst ? 14.0 : 12.0 + _rng.NextDouble() * 14.0);
 
             _loopTimer = new DispatcherTimer(DispatcherPriority.Render);
             _loopTimer.Interval = TimeSpan.FromMilliseconds(16);
             _loopTimer.Tick += OnLoopTick;
             _loopTimer.Start();
+
+            if (_isPrimaryWindow)
+                SourceInitialized += OnPrimarySourceInitialized;
+        }
+
+        private void OnPrimarySourceInitialized(object sender, EventArgs e)
+        {
+            IntPtr handle = new WindowInteropHelper(this).Handle;
+            _hwndSource = HwndSource.FromHwnd(handle);
+            if (_hwndSource != null)
+                _hwndSource.AddHook(WndProcHook);
+            RegisterHotKey(handle, HOTKEY_ID, 0x0002 | 0x0001, 0x20); // Ctrl + Alt + Space
+        }
+
+        private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_ID)
+            {
+                _manager.ToggleVoiceCommand(this);
+                handled = true;
+            }
+            return IntPtr.Zero;
         }
 
         private void PlaceInitialPosition(bool isFirst, double? nearX, double? nearY)
@@ -967,6 +1500,88 @@ namespace RuchnoyIlya
             bubbleStack.Children.Add(tailPatch);
             _bubbleContainer.Children.Add(bubbleStack);
 
+            // Animated thought cloud (shown in same top zone while PetState.Thinking)
+            _thoughtCloudContainer = new Grid
+            {
+                IsHitTestVisible = false,
+                Opacity = 0,
+                Visibility = Visibility.Hidden,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Bottom
+            };
+
+            var thoughtStack = new StackPanel
+            {
+                Orientation = Orientation.Vertical,
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+
+            var dotsPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            _thoughtDotTransforms = new TranslateTransform[3];
+            for (int i = 0; i < 3; i++)
+            {
+                _thoughtDotTransforms[i] = new TranslateTransform(0, 0);
+                var dot = new Ellipse
+                {
+                    Width = 9,
+                    Height = 9,
+                    Fill = new SolidColorBrush(Color.FromRgb(45, 45, 45)),
+                    Margin = new Thickness(4, 2, 4, 2),
+                    RenderTransform = _thoughtDotTransforms[i]
+                };
+                dotsPanel.Children.Add(dot);
+            }
+
+            var cloudBorder = new Border
+            {
+                Background = Brushes.White,
+                BorderBrush = new SolidColorBrush(Color.FromRgb(26, 26, 26)),
+                BorderThickness = new Thickness(2.5),
+                CornerRadius = new CornerRadius(18),
+                Padding = new Thickness(12, 8, 12, 8),
+                Effect = new DropShadowEffect
+                {
+                    Color = Colors.Black,
+                    Opacity = 0.25,
+                    BlurRadius = 8,
+                    ShadowDepth = 2,
+                    Direction = 270
+                },
+                Child = dotsPanel
+            };
+
+            var puffMid = new Ellipse
+            {
+                Width = 12,
+                Height = 12,
+                Fill = Brushes.White,
+                Stroke = new SolidColorBrush(Color.FromRgb(26, 26, 26)),
+                StrokeThickness = 2,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(-14, 4, 0, 0)
+            };
+
+            var puffSmall = new Ellipse
+            {
+                Width = 8,
+                Height = 8,
+                Fill = Brushes.White,
+                Stroke = new SolidColorBrush(Color.FromRgb(26, 26, 26)),
+                StrokeThickness = 1.8,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(-22, 3, 0, 0)
+            };
+
+            thoughtStack.Children.Add(cloudBorder);
+            thoughtStack.Children.Add(puffMid);
+            thoughtStack.Children.Add(puffSmall);
+            _thoughtCloudContainer.Children.Add(thoughtStack);
+            _bubbleContainer.Children.Add(_thoughtCloudContainer);
+
             var charHost = new Grid
             {
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -1007,9 +1622,42 @@ namespace RuchnoyIlya
             _spriteImage.MouseLeftButtonDown += OnSpriteMouseLeftButtonDown;
             _spriteImage.MouseMove += OnSpriteMouseMove;
             _spriteImage.MouseLeftButtonUp += OnSpriteMouseLeftButtonUp;
+            _spriteImage.MouseDown += (s, e) =>
+            {
+                if (e.ChangedButton == MouseButton.Middle)
+                {
+                    _manager.ToggleVoiceCommand(this);
+                    e.Handled = true;
+                }
+            };
+
+            _pocketBadgeText = new TextBlock
+            {
+                Text = "0",
+                FontFamily = new FontFamily("Segoe UI"),
+                FontSize = 11,
+                FontWeight = FontWeights.Bold,
+                Foreground = Brushes.White
+            };
+
+            _pocketBadge = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(220, 32, 32, 36)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(255, 200, 60)),
+                BorderThickness = new Thickness(1.8),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(6, 2, 6, 2),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 26, 4, 0),
+                Visibility = Visibility.Collapsed,
+                IsHitTestVisible = false,
+                Child = _pocketBadgeText
+            };
 
             charHost.Children.Add(_shadowEllipse);
             charHost.Children.Add(_spriteImage);
+            charHost.Children.Add(_pocketBadge);
 
             root.Children.Add(_bubbleContainer);
             root.Children.Add(charHost);
@@ -1039,6 +1687,16 @@ namespace RuchnoyIlya
 
             menu.Items.Add(new Separator());
 
+            var voiceItem = new MenuItem { Header = "Голосовая команда (Ctrl+Alt+Space)" };
+            voiceItem.Click += (s, e) => _manager.ToggleVoiceCommand(this);
+            menu.Items.Add(voiceItem);
+
+            var aiSettingsItem = new MenuItem { Header = "Настройки ИИ (Gemini + голос)" };
+            aiSettingsItem.Click += (s, e) => _manager.OpenAiSettings();
+            menu.Items.Add(aiSettingsItem);
+
+            menu.Items.Add(new Separator());
+
             var sayItem = new MenuItem { Header = "Сказать случайную фразу" };
             sayItem.Click += (s, e) => SayRandomPhrase();
             menu.Items.Add(sayItem);
@@ -1061,7 +1719,25 @@ namespace RuchnoyIlya
             flipNowItem.Click += (s, e) => TriggerBackflip();
             menu.Items.Add(flipNowItem);
 
+            var stealNowItem = new MenuItem { Header = "Взять иконку в карман" };
+            stealNowItem.Click += (s, e) => TriggerStealIcon(true);
+            menu.Items.Add(stealNowItem);
+
+            _ctxReturnIconsItem = new MenuItem { Header = "Вытряхнуть иконки из кармана" };
+            _ctxReturnIconsItem.Click += (s, e) =>
+            {
+                int count = RestorePocketIcons(false);
+                _manager.SyncAllPocketBackups();
+                _manager.SyncMenuStates();
+                if (count > 0) ShowStatusBubble("Вернул иконки: " + count + "!", 2.5);
+            };
+            menu.Items.Add(_ctxReturnIconsItem);
+
             menu.Items.Add(new Separator());
+
+            _ctxStealAutoItem = new MenuItem { Header = "Красть иконки сам (авто)", IsCheckable = true };
+            _ctxStealAutoItem.Click += (s, e) => _manager.ToggleAutoStealAll();
+            menu.Items.Add(_ctxStealAutoItem);
 
             _ctxParkourAutoItem = new MenuItem { Header = "Паркур по иконкам (авто)", IsCheckable = true };
             _ctxParkourAutoItem.Click += (s, e) => _manager.ToggleAutoParkourAll();
@@ -1106,6 +1782,14 @@ namespace RuchnoyIlya
             bool hasMultiple = _manager.PetCount > 1;
             if (_ctxRemoveThisItem != null) _ctxRemoveThisItem.IsEnabled = hasMultiple;
             if (_ctxRemoveExtrasItem != null) _ctxRemoveExtrasItem.IsEnabled = hasMultiple;
+            if (_ctxReturnIconsItem != null)
+            {
+                _ctxReturnIconsItem.IsEnabled = _pocket.Count > 0;
+                _ctxReturnIconsItem.Header = _pocket.Count > 0
+                    ? "Вытряхнуть иконки из кармана (" + _pocket.Count + ")"
+                    : "Вытряхнуть иконки из кармана";
+            }
+            if (_ctxStealAutoItem != null) _ctxStealAutoItem.IsChecked = _manager.AutoStealIconsEnabled;
             if (_ctxParkourAutoItem != null) _ctxParkourAutoItem.IsChecked = _manager.AutoParkourEnabled;
             if (_ctxBackflipAutoItem != null) _ctxBackflipAutoItem.IsChecked = _manager.AutoBackflipEnabled;
             if (_ctxPauseItem != null) _ctxPauseItem.IsChecked = _manager.IsPaused;
@@ -1141,6 +1825,13 @@ namespace RuchnoyIlya
             _autoParkourEnabled = enabled;
             if (enabled)
                 _nextParkourTime = DateTime.UtcNow.AddSeconds(4.0 + _rng.NextDouble() * 6.0);
+        }
+
+        public void SetAutoSteal(bool enabled)
+        {
+            _autoStealEnabled = enabled;
+            if (enabled)
+                _nextStealTime = DateTime.UtcNow.AddSeconds(10.0 + _rng.NextDouble() * 12.0);
         }
 
         public void SetPaused(bool paused)
@@ -1186,6 +1877,10 @@ namespace RuchnoyIlya
             _isDragging = false;
             _dragStartScreenDip = GetCursorScreenDip(e);
             _windowStartPos = new Point(Left, Top);
+            _shakeLastX = _dragStartScreenDip.X;
+            _shakeDir = 0;
+            _shakeReversals = 0;
+            _shakeWindowStart = DateTime.UtcNow;
             _spriteImage.CaptureMouse();
             e.Handled = true;
         }
@@ -1201,9 +1896,10 @@ namespace RuchnoyIlya
             if (!_isDragging && (dx * dx + dy * dy) > 36)
             {
                 _isDragging = true;
-                if (_state == PetState.Backflip || _state == PetState.Parkour)
+                if (_state == PetState.Backflip || _state == PetState.Parkour || _state == PetState.StealingIcon)
                 {
                     _parkourRoute.Clear();
+                    _stealTarget = null;
                     ResetFlipTransforms();
                     _state = _isUserPaused ? PetState.Paused : PetState.Idle;
                 }
@@ -1216,6 +1912,46 @@ namespace RuchnoyIlya
             {
                 Left = _windowStartPos.X + dx;
                 Top = _windowStartPos.Y + dy;
+
+                // Shake detection: 3 rapid horizontal direction reversals within 1.1s
+                double stepX = currentScreen.X - _shakeLastX;
+                if (Math.Abs(stepX) > 12.0)
+                {
+                    int dir = stepX > 0 ? 1 : -1;
+                    DateTime now = DateTime.UtcNow;
+                    if (_shakeDir != 0 && dir != _shakeDir)
+                    {
+                        if ((now - _shakeWindowStart).TotalMilliseconds > 1100)
+                        {
+                            _shakeReversals = 1;
+                            _shakeWindowStart = now;
+                        }
+                        else
+                        {
+                            _shakeReversals++;
+                        }
+                    }
+                    else if (_shakeDir == 0)
+                    {
+                        _shakeWindowStart = now;
+                    }
+
+                    _shakeDir = dir;
+                    _shakeLastX = currentScreen.X;
+                    _spriteRotate.Angle = dir * 10.0;
+
+                    if (_shakeReversals >= 3 && _pocket.Count > 0)
+                    {
+                        _shakeReversals = 0;
+                        int restored = RestorePocketIcons(false);
+                        _manager.SyncAllPocketBackups();
+                        _manager.SyncMenuStates();
+                        if (restored > 0)
+                        {
+                            ShowStatusBubble("Ладно, ладно, вернул!", 2.5);
+                        }
+                    }
+                }
             }
         }
 
@@ -1229,6 +1965,7 @@ namespace RuchnoyIlya
             if (_isDragging)
             {
                 _isDragging = false;
+                _spriteRotate.Angle = 0;
                 ClampToWorkArea();
                 if (!_isUserPaused && _state != PetState.Talking)
                 {
@@ -1262,6 +1999,8 @@ namespace RuchnoyIlya
             _lastPhraseIndex = index;
             PhraseEntry phrase = _assets.Phrases[index];
 
+            RussianTts.Stop();
+            HideThoughtCloud();
             if (_state == PetState.Backflip || _state == PetState.Parkour)
             {
                 _parkourRoute.Clear();
@@ -1286,6 +2025,107 @@ namespace RuchnoyIlya
             _assets.PlayVoiceAsync(phrase.AudioBytes);
         }
 
+        public void ShowStatusBubble(string text, double durationSeconds)
+        {
+            HideThoughtCloud();
+            if (_state == PetState.Backflip || _state == PetState.Parkour)
+            {
+                _parkourRoute.Clear();
+                ResetFlipTransforms();
+            }
+
+            _state = PetState.Talking;
+            _stateUntilTime = DateTime.UtcNow.AddSeconds(durationSeconds);
+            _nextBackflipTime = DateTime.UtcNow.AddSeconds(BackflipIntervalSeconds + durationSeconds);
+            _nextParkourTime = DateTime.UtcNow.AddSeconds(6.0 + durationSeconds);
+            _spriteFlip.ScaleX = 1;
+            _spriteRotate.Angle = 0;
+            _spriteBounce.Y = 0;
+            _currentBounceY = 0;
+            _targetBounceY = 0;
+            _currentTilt = 0;
+            _targetTilt = 0;
+            _spriteImage.Source = _assets.Sprites["talk"];
+            _bubbleTextBlock.Text = text;
+            ShowSpeechBubble();
+        }
+
+        public void StartThinking()
+        {
+            if (_state == PetState.Backflip || _state == PetState.Parkour)
+            {
+                _parkourRoute.Clear();
+                ResetFlipTransforms();
+            }
+
+            _state = PetState.Thinking;
+            _thinkElapsed = 0.0;
+            _spriteFlip.ScaleX = 1;
+            _spriteRotate.Angle = 0;
+            _spriteBounce.Y = 0;
+            _currentBounceY = 0;
+            _targetBounceY = 0;
+            _currentTilt = 0;
+            _targetTilt = 0;
+            _spriteImage.Source = _assets.Sprites["think"];
+
+            // Hide text bubble and show animated thought cloud
+            _bubbleBorder.Visibility = Visibility.Collapsed;
+            var parentPanel = _bubbleBorder.Parent as FrameworkElement;
+            if (parentPanel != null) parentPanel.Visibility = Visibility.Collapsed;
+
+            _bubbleContainer.BeginAnimation(OpacityProperty, null);
+            _bubbleContainer.Opacity = 1.0;
+            _bubbleContainer.Visibility = Visibility.Visible;
+            _thoughtCloudContainer.Visibility = Visibility.Visible;
+            _thoughtCloudContainer.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(160)));
+        }
+
+        public void StartSpeakingAi()
+        {
+            HideThoughtCloud();
+            _bubbleContainer.Visibility = Visibility.Hidden;
+            _bubbleContainer.Opacity = 0;
+
+            _state = PetState.SpeakingAi;
+            _thinkElapsed = 0.0;
+            _stateUntilTime = DateTime.UtcNow.AddSeconds(20.0); // Safety timeout; FinishSpeakingAi ends earlier
+            _nextBackflipTime = DateTime.UtcNow.AddSeconds(BackflipIntervalSeconds + 6.0);
+            _nextParkourTime = DateTime.UtcNow.AddSeconds(8.0);
+            _spriteFlip.ScaleX = 1;
+            _spriteRotate.Angle = 0;
+            _spriteBounce.Y = 0;
+            _spriteImage.Source = _assets.Sprites["talk"];
+        }
+
+        public void FinishSpeakingAi()
+        {
+            if (_state != PetState.SpeakingAi) return;
+            _spriteRotate.Angle = 0;
+            _spriteBounce.Y = 0;
+            _state = _isUserPaused ? PetState.Paused : PetState.Idle;
+            _spriteImage.Source = _assets.Sprites["idle"];
+            _spriteFlip.ScaleX = _facingRight ? 1 : -1;
+            _stateUntilTime = DateTime.UtcNow.AddSeconds(1.2 + _rng.NextDouble() * 1.4);
+            _nextBackflipTime = DateTime.UtcNow.AddSeconds(BackflipIntervalSeconds);
+        }
+
+        private void HideThoughtCloud()
+        {
+            if (_thoughtCloudContainer != null)
+            {
+                _thoughtCloudContainer.BeginAnimation(OpacityProperty, null);
+                _thoughtCloudContainer.Opacity = 0;
+                _thoughtCloudContainer.Visibility = Visibility.Hidden;
+            }
+            if (_bubbleBorder != null)
+            {
+                _bubbleBorder.Visibility = Visibility.Visible;
+                var parentPanel = _bubbleBorder.Parent as FrameworkElement;
+                if (parentPanel != null) parentPanel.Visibility = Visibility.Visible;
+            }
+        }
+
         public void TriggerBackflip()
         {
             if (_isDragging || _state == PetState.Talking || _state == PetState.Backflip || _state == PetState.Parkour)
@@ -1298,6 +2138,213 @@ namespace RuchnoyIlya
             _targetTilt = 0;
             _spriteFlip.ScaleX = _facingRight ? 1 : -1;
             _spriteImage.Source = _assets.Sprites["bf_crouch"];
+        }
+
+        public void TriggerStealIcon(bool manual)
+        {
+            if (_isDragging || _state == PetState.Talking || _state == PetState.Thinking ||
+                _state == PetState.SpeakingAi || _state == PetState.StealingIcon)
+                return;
+
+            if (!manual && _pocket.Count >= 3)
+                return;
+
+            bool autoArrangeOn;
+            string diagReason;
+            List<DesktopIconTarget> targets = DesktopShellHelper.GetStealableIcons(this, out autoArrangeOn, out diagReason);
+            if (targets.Count == 0)
+            {
+                if (manual)
+                {
+                    ShowStatusBubble(
+                        autoArrangeOn
+                            ? "Отключи автоупорядочивание значков на рабочем столе!"
+                            : (diagReason ?? "На рабочем столе нет иконок для кармана!"),
+                        4.0);
+                }
+                _nextStealTime = DateTime.UtcNow.AddSeconds(18.0);
+                return;
+            }
+
+            if (autoArrangeOn)
+            {
+                if (manual)
+                    ShowStatusBubble("Отключи автоупорядочивание значков на рабочем столе!", 3.5);
+                _nextStealTime = DateTime.UtcNow.AddSeconds(25.0);
+                return;
+            }
+
+            if (_state == PetState.Backflip || _state == PetState.Parkour)
+            {
+                _parkourRoute.Clear();
+                ResetFlipTransforms();
+            }
+
+            _stealTarget = targets[_rng.Next(targets.Count)];
+            _stealPhase = 0;
+            _stealElapsed = 0;
+            _state = PetState.StealingIcon;
+            _lastAnimTime = DateTime.UtcNow;
+            _walkStepIndex = 0;
+        }
+
+        private void UpdateStealIcon(double dt, DateTime now)
+        {
+            if (_stealTarget == null)
+            {
+                _state = _isUserPaused ? PetState.Paused : PetState.Idle;
+                return;
+            }
+
+            _stealElapsed += dt;
+
+            if (_stealPhase == 0)
+            {
+                // Sprint to just beside/below the icon
+                double goalFeetX = _stealTarget.BoundsDip.Left + _stealTarget.BoundsDip.Width * 0.5;
+                double goalFeetY = Math.Min(SystemParameters.WorkArea.Bottom - 6, _stealTarget.BoundsDip.Bottom + 16);
+                double targetLeft = LeftForFeetX(goalFeetX);
+                double targetTop = TopForFeetY(goalFeetY);
+
+                double dx = targetLeft - Left;
+                double dy = targetTop - Top;
+                double dist = Math.Sqrt(dx * dx + dy * dy);
+                double speed = 240.0;
+
+                if (dist <= speed * dt + 4.0 || _stealElapsed > 4.0)
+                {
+                    Left = targetLeft;
+                    Top = targetTop;
+                    ClampToWorkArea();
+                    _stealPhase = 1;
+                    _stealElapsed = 0;
+                    _spriteImage.Source = _assets.Sprites["bf_crouch"];
+                    _spriteRotate.Angle = 0;
+                    _spriteBounce.Y = 0;
+                    return;
+                }
+
+                Left += (dx / dist) * speed * dt;
+                Top += (dy / dist) * speed * dt;
+                _facingRight = (dx >= 0);
+                _spriteFlip.ScaleX = _facingRight ? 1 : -1;
+
+                if ((now - _lastAnimTime).TotalMilliseconds >= 100)
+                {
+                    _lastAnimTime = now;
+                    _walkStepIndex = (_walkStepIndex + 1) % 3;
+                    if (_walkStepIndex == 0) { _spriteImage.Source = _assets.Sprites["pk_sprint"]; _spriteBounce.Y = -2; _spriteRotate.Angle = 4; }
+                    else if (_walkStepIndex == 1) { _spriteImage.Source = _assets.Sprites["walk_c1"]; _spriteBounce.Y = 1; _spriteRotate.Angle = 3; }
+                    else { _spriteImage.Source = _assets.Sprites["walk_c2"]; _spriteBounce.Y = 1; _spriteRotate.Angle = 3; }
+                }
+                return;
+            }
+
+            if (_stealPhase == 1)
+            {
+                // Crouch and pocket the icon!
+                _spriteImage.Source = _assets.Sprites["bf_crouch"];
+                if (_stealElapsed >= 0.16)
+                {
+                    BitmapSource thumb = DesktopShellHelper.CaptureIconBitmap(_stealTarget.BoundsPx);
+                    bool moved = DesktopShellHelper.MoveIcon(_stealTarget.Index, _stealTarget.Name, 12000, 12000);
+                    if (moved)
+                    {
+                        double iconCx = _stealTarget.BoundsDip.Left + _stealTarget.BoundsDip.Width * 0.5;
+                        double iconCy = _stealTarget.BoundsDip.Top + _stealTarget.BoundsDip.Height * 0.5;
+                        double pocketX = GetFeetX();
+                        double pocketY = GetFeetY() - 180.0 * _scaleFactor;
+
+                        if (thumb != null)
+                        {
+                            var fly = new FlyingIconWindow(thumb, iconCx, iconCy, pocketX, pocketY, true);
+                            fly.Show();
+                        }
+
+                        _pocket.Add(new PocketedIconEntry
+                        {
+                            Index = _stealTarget.Index,
+                            IconName = _stealTarget.Name,
+                            OrigX = _stealTarget.OrigX,
+                            OrigY = _stealTarget.OrigY,
+                            Thumbnail = thumb
+                        });
+                        UpdatePocketBadge();
+                        _manager.SyncAllPocketBackups();
+                        _manager.SyncMenuStates();
+                    }
+
+                    _stealPhase = 2;
+                    _stealElapsed = 0;
+                    _spriteImage.Source = _assets.Sprites["pk_land"];
+                }
+                return;
+            }
+
+            // Phase 2: sneaky landing pose then resume
+            _spriteImage.Source = _assets.Sprites["pk_land"];
+            if (_stealElapsed >= 0.25)
+            {
+                _stealTarget = null;
+                _spriteRotate.Angle = 0;
+                _spriteBounce.Y = 0;
+                _nextStealTime = now.AddSeconds(18.0 + _rng.NextDouble() * 14.0);
+                _nextBackflipTime = now.AddSeconds(BackflipIntervalSeconds);
+                _state = _isUserPaused ? PetState.Paused : PetState.Idle;
+                _spriteImage.Source = _assets.Sprites["idle"];
+                _stateUntilTime = now.AddSeconds(1.0 + _rng.NextDouble());
+            }
+        }
+
+        public int RestorePocketIcons(bool silent)
+        {
+            if (_pocket.Count == 0) return 0;
+
+            int count = _pocket.Count;
+            double pocketX = GetFeetX();
+            double pocketY = GetFeetY() - 180.0 * _scaleFactor;
+
+            Matrix fromDev = Matrix.Identity;
+            try
+            {
+                var src = PresentationSource.FromVisual(this);
+                if (src != null && src.CompositionTarget != null)
+                    fromDev = src.CompositionTarget.TransformFromDevice;
+            }
+            catch { }
+
+            foreach (var item in _pocket)
+            {
+                try
+                {
+                    DesktopShellHelper.MoveIcon(item.Index, item.IconName, item.OrigX, item.OrigY);
+                    if (!silent && item.Thumbnail != null)
+                    {
+                        Point destDip = fromDev.Transform(new Point(item.OrigX + 24, item.OrigY + 24));
+                        var fly = new FlyingIconWindow(item.Thumbnail, pocketX, pocketY, destDip.X, destDip.Y, false);
+                        fly.Show();
+                    }
+                }
+                catch { }
+            }
+
+            _pocket.Clear();
+            UpdatePocketBadge();
+            return count;
+        }
+
+        private void UpdatePocketBadge()
+        {
+            if (_pocketBadge == null || _pocketBadgeText == null) return;
+            if (_pocket.Count > 0)
+            {
+                _pocketBadgeText.Text = "🎒 " + _pocket.Count;
+                _pocketBadge.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _pocketBadge.Visibility = Visibility.Collapsed;
+            }
         }
 
         public void TriggerParkour()
@@ -1316,11 +2363,63 @@ namespace RuchnoyIlya
             StartNextParkourLeg(true);
         }
 
+        public void JumpToAppWindow(Rect winBounds)
+        {
+            if (_isDragging) return;
+            if (_state == PetState.Backflip) ResetFlipTransforms();
+            HideThoughtCloud();
+            _bubbleContainer.Visibility = Visibility.Hidden;
+
+            _parkourRoute.Clear();
+            Rect workArea = SystemParameters.WorkArea;
+            double minX = winBounds.Left + 45;
+            double maxX = Math.Max(minX, winBounds.Right - 45);
+            double landingX = minX + _rng.NextDouble() * (maxX - minX);
+            double landingY = Math.Max(workArea.Top + 24, winBounds.Top + 3.0);
+
+            _parkourRoute.Enqueue(new ParkourTarget
+            {
+                FeetX = landingX,
+                FeetY = landingY,
+                MoveType = (_rng.NextDouble() < 0.5) ? ParkourMoveType.Leap : ParkourMoveType.Frontflip,
+                IsIconPerch = true
+            });
+
+            // Optional second hop along the same window's top edge
+            if (winBounds.Width >= 260)
+            {
+                double secondX = (landingX < (winBounds.Left + winBounds.Right) * 0.5)
+                    ? Math.Min(maxX, landingX + 140)
+                    : Math.Max(minX, landingX - 140);
+                _parkourRoute.Enqueue(new ParkourTarget
+                {
+                    FeetX = secondX,
+                    FeetY = landingY,
+                    MoveType = ParkourMoveType.SpeedVault,
+                    IsIconPerch = true
+                });
+            }
+
+            _state = PetState.Parkour;
+            StartNextParkourLeg(true);
+        }
+
         private void BuildParkourRoute()
         {
             _parkourRoute.Clear();
             List<Rect> icons = DesktopIconReader.GetDesktopIconRects(this);
             Rect workArea = SystemParameters.WorkArea;
+
+            // Also include top ledges of open, non-maximized application windows
+            List<AppWindowInfo> openWins = WindowTracker.GetOpenWindows(this);
+            foreach (var w in openWins)
+            {
+                if (!w.IsMinimized && w.BoundsDip.Width >= 140 && w.BoundsDip.Top >= workArea.Top + 26 && w.BoundsDip.Top <= workArea.Bottom - 40)
+                {
+                    double ledgeX = w.BoundsDip.Left + 45 + _rng.NextDouble() * Math.Max(10, w.BoundsDip.Width - 90);
+                    icons.Add(new Rect(ledgeX - 24, w.BoundsDip.Top - 2, 48, 32));
+                }
+            }
 
             if (icons.Count == 0)
             {
@@ -1896,6 +2995,12 @@ namespace RuchnoyIlya
 
             if (_isDragging) return;
 
+            if (_state == PetState.StealingIcon)
+            {
+                UpdateStealIcon(dt, now);
+                return;
+            }
+
             if (_state == PetState.Parkour)
             {
                 UpdateParkour(dt, now);
@@ -1905,6 +3010,36 @@ namespace RuchnoyIlya
             if (_state == PetState.Backflip)
             {
                 UpdateBackflip(dt, now);
+                return;
+            }
+
+            if (_state == PetState.Thinking)
+            {
+                _thinkElapsed += dt;
+                _spriteImage.Source = _assets.Sprites["think"];
+                _spriteRotate.Angle = Math.Sin(_thinkElapsed * 3.0) * 3.5;
+                _spriteBounce.Y = -Math.Abs(Math.Sin(_thinkElapsed * 2.2)) * 2.5;
+                if (_thoughtDotTransforms != null)
+                {
+                    for (int i = 0; i < _thoughtDotTransforms.Length; i++)
+                    {
+                        double wave = Math.Sin(_thinkElapsed * 7.0 - i * 0.9);
+                        _thoughtDotTransforms[i].Y = wave > 0 ? -wave * 6.0 : 0;
+                    }
+                }
+                return;
+            }
+
+            if (_state == PetState.SpeakingAi)
+            {
+                _thinkElapsed += dt;
+                _spriteImage.Source = _assets.Sprites["talk"];
+                _spriteBounce.Y = -Math.Abs(Math.Sin(_thinkElapsed * 9.0)) * 2.5;
+                _spriteRotate.Angle = Math.Sin(_thinkElapsed * 4.5) * 1.2;
+                if (now >= _stateUntilTime)
+                {
+                    FinishSpeakingAi();
+                }
                 return;
             }
 
@@ -1921,10 +3056,23 @@ namespace RuchnoyIlya
                 return;
             }
 
+            if (!_isUserPaused && _autoStealEnabled && _pocket.Count < 3 && now >= _nextStealTime)
+            {
+                TriggerStealIcon(false);
+                if (_state == PetState.StealingIcon)
+                    return;
+            }
+
             if (!_isUserPaused && _autoParkourEnabled && now >= _nextParkourTime)
             {
                 TriggerParkour();
-                if (_state == PetState.Parkour)
+                if (_state == PetState.StealingIcon)
+            {
+                UpdateStealIcon(dt, now);
+                return;
+            }
+
+            if (_state == PetState.Parkour)
                     return;
             }
 
@@ -1993,6 +3141,16 @@ namespace RuchnoyIlya
         public void ClosePet()
         {
             _loopTimer.Stop();
+            if (_isPrimaryWindow)
+            {
+                try
+                {
+                    IntPtr handle = new WindowInteropHelper(this).Handle;
+                    if (handle != IntPtr.Zero) UnregisterHotKey(handle, HOTKEY_ID);
+                    if (_hwndSource != null) _hwndSource.RemoveHook(WndProcHook);
+                }
+                catch { }
+            }
             Close();
         }
     }
