@@ -39,6 +39,7 @@ $outExe = Join-Path $proj "Ручной Илья.exe"
   "/resource:$proj\assets\pk_vault.png,pk_vault.png" `
   "/resource:$proj\assets\pk_leap.png,pk_leap.png" `
   "/resource:$proj\assets\pk_land.png,pk_land.png" `
+  "/resource:$proj\assets\handshake.png,handshake.png" `
   "/resource:$proj\assets\ilya.ico,ilya.ico" `
   "/resource:$proj\assets\ilya_ref.wav,ilya_ref.wav" `
   "/resource:$proj\assets\ilya_voice.wav,ilya_voice.wav" `
@@ -46,6 +47,11 @@ $outExe = Join-Path $proj "Ручной Илья.exe"
   "/resource:$proj\assets\phrase_golda.wav,phrase_golda.wav" `
   "/resource:$proj\assets\phrase_kruzhok.wav,phrase_kruzhok.wav" `
   "/resource:$proj\assets\phrase_kruzhok2.wav,phrase_kruzhok2.wav" `
+  "/resource:$proj\assets\phrase_bratanchik.wav,phrase_bratanchik.wav" `
+  "/resource:$proj\assets\clap.wav,clap.wav" `
+  "/resource:$proj\assets\fart1.wav,fart1.wav" `
+  "/resource:$proj\assets\fart2.wav,fart2.wav" `
+  "/resource:$proj\assets\fart3.wav,fart3.wav" `
   "$proj\Program.cs" `
   "$proj\VoiceAgent.cs" `
   "$proj\DesktopPocket.cs"

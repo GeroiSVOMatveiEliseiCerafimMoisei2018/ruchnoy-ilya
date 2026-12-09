@@ -22,7 +22,7 @@ using Drawing = System.Drawing;
 [assembly: AssemblyTitle("Ручной Илья")]
 [assembly: AssemblyProduct("Ручной Илья")]
 [assembly: AssemblyDescription("Настольный питомец Ручной Илья")]
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
 
 namespace RuchnoyIlya
 {
@@ -36,6 +36,8 @@ namespace RuchnoyIlya
         Backflip,
         Parkour,
         StealingIcon,
+        StealingWindow,
+        Handshake,
         Paused
     }
 
@@ -529,6 +531,9 @@ namespace RuchnoyIlya
         public Dictionary<string, BitmapImage> Sprites { get; private set; }
         public List<PhraseEntry> Phrases { get; private set; }
         public byte[] IconBytes { get; private set; }
+        public byte[] ClapSound { get; private set; }
+        public byte[] BratanchikVoice { get; private set; }
+        public List<byte[]> FartSounds { get; private set; }
 
         private SoundPlayer _soundPlayer;
         private MemoryStream _soundStream;
@@ -537,7 +542,22 @@ namespace RuchnoyIlya
         {
             Sprites = new Dictionary<string, BitmapImage>();
             Phrases = new List<PhraseEntry>();
+            FartSounds = new List<byte[]>();
             LoadAll();
+        }
+
+        private static byte[] LoadEmbeddedBytes(Assembly asm, string resourceName)
+        {
+            using (Stream s = asm.GetManifestResourceStream(resourceName))
+            {
+                if (s == null)
+                    throw new InvalidOperationException("Missing embedded audio: " + resourceName);
+                using (var ms = new MemoryStream())
+                {
+                    s.CopyTo(ms);
+                    return ms.ToArray();
+                }
+            }
         }
 
         private void LoadAll()
@@ -547,7 +567,8 @@ namespace RuchnoyIlya
                 "idle", "talk", "think",
                 "walk_c1", "walk_p1", "walk_c2", "walk_p2",
                 "bf_crouch", "bf_launch", "bf_tuck", "bf_land",
-                "pk_sprint", "pk_vault", "pk_leap", "pk_land"
+                "pk_sprint", "pk_vault", "pk_leap", "pk_land",
+                "handshake"
             };
             Assembly asm = Assembly.GetExecutingAssembly();
 
@@ -579,19 +600,15 @@ namespace RuchnoyIlya
 
             foreach (var def in phraseDefs)
             {
-                using (Stream wavStream = asm.GetManifestResourceStream(def.ResourceName))
-                {
-                    if (wavStream == null)
-                        throw new InvalidOperationException("Missing embedded audio: " + def.ResourceName);
-
-                    using (var ms = new MemoryStream())
-                    {
-                        wavStream.CopyTo(ms);
-                        def.AudioBytes = ms.ToArray();
-                    }
-                }
+                def.AudioBytes = LoadEmbeddedBytes(asm, def.ResourceName);
                 Phrases.Add(def);
             }
+
+            ClapSound = LoadEmbeddedBytes(asm, "clap.wav");
+            BratanchikVoice = LoadEmbeddedBytes(asm, "phrase_bratanchik.wav");
+            FartSounds.Add(LoadEmbeddedBytes(asm, "fart1.wav"));
+            FartSounds.Add(LoadEmbeddedBytes(asm, "fart2.wav"));
+            FartSounds.Add(LoadEmbeddedBytes(asm, "fart3.wav"));
 
             using (Stream icoStream = asm.GetManifestResourceStream("ilya.ico"))
             {
@@ -673,8 +690,10 @@ namespace RuchnoyIlya
         private WinForms.MenuItem _trayRemoveExtrasItem;
         private WinForms.MenuItem _trayReturnIconsItem;
         private WinForms.MenuItem _trayStealAutoItem;
+        private WinForms.MenuItem _trayStealWinAutoItem;
         private WinForms.MenuItem _trayParkourAutoItem;
         private WinForms.MenuItem _trayBackflipAutoItem;
+        private WinForms.MenuItem _trayNonstopFartItem;
         private WinForms.MenuItem _trayPauseItem;
         private WinForms.MenuItem _trayTopmostItem;
         private WinForms.MenuItem _traySizeSmallItem;
@@ -686,6 +705,8 @@ namespace RuchnoyIlya
         public bool AutoBackflipEnabled { get; private set; }
         public bool AutoParkourEnabled { get; private set; }
         public bool AutoStealIconsEnabled { get; private set; }
+        public bool AutoStealWindowsEnabled { get; private set; }
+        public bool NonstopFartMode { get; private set; }
         public bool Topmost { get; private set; }
         public int PetCount { get { return _pets.Count; } }
         public AppConfig Config { get; private set; }
@@ -693,20 +714,70 @@ namespace RuchnoyIlya
         private MicRecorder _recorder;
         private volatile bool _isVoiceBusy;
         private IlyaWindow _voiceOwner;
+        private bool _suppressConfigSave;
+        private DispatcherTimer _managerTimer;
+        private DateTime _nextNonstopFartTime = DateTime.UtcNow;
+        private int _fartPetCursor;
+        private readonly Dictionary<string, DateTime> _handshakeCooldowns = new Dictionary<string, DateTime>();
 
         public PetManager()
         {
-            ScaleFactor = 0.42;
-            IsPaused = false;
-            AutoBackflipEnabled = true;
-            AutoParkourEnabled = true;
-            AutoStealIconsEnabled = true;
-            Topmost = true;
-
             RestoreLeftoverPocketBackup();
             Config = AppConfig.Load();
+
+            ScaleFactor = Config.ScaleFactor;
+            IsPaused = Config.IsPaused;
+            AutoBackflipEnabled = Config.AutoBackflipEnabled;
+            AutoParkourEnabled = Config.AutoParkourEnabled;
+            AutoStealIconsEnabled = Config.AutoStealIconsEnabled;
+            AutoStealWindowsEnabled = Config.AutoStealWindowsEnabled;
+            NonstopFartMode = Config.NonstopFartMode;
+            Topmost = Config.Topmost;
+
             _assets = new PetAssets();
             BuildTrayIcon();
+
+            _managerTimer = new DispatcherTimer();
+            _managerTimer.Interval = TimeSpan.FromMilliseconds(120);
+            _managerTimer.Tick += OnManagerTick;
+            _managerTimer.Start();
+        }
+
+        public void SavePetSettings()
+        {
+            if (_suppressConfigSave || Config == null) return;
+            Config.SettingsVersion = AppConfig.CurrentSettingsVersion;
+            Config.ScaleFactor = ScaleFactor;
+            Config.IsPaused = IsPaused;
+            Config.AutoBackflipEnabled = AutoBackflipEnabled;
+            Config.AutoParkourEnabled = AutoParkourEnabled;
+            Config.AutoStealIconsEnabled = AutoStealIconsEnabled;
+            Config.AutoStealWindowsEnabled = AutoStealWindowsEnabled;
+            Config.NonstopFartMode = NonstopFartMode;
+            Config.Topmost = Topmost;
+            Config.PetCount = Math.Max(1, _pets.Count);
+            Config.Save();
+        }
+
+        public IlyaWindow SpawnInitialPets()
+        {
+            _suppressConfigSave = true;
+            IlyaWindow first = null;
+            try
+            {
+                int targetCount = Math.Max(1, Math.Min(MaxPets, Config.PetCount));
+                for (int i = 0; i < targetCount; i++)
+                {
+                    var w = SpawnIlya(null, null);
+                    if (first == null) first = w;
+                }
+            }
+            finally
+            {
+                _suppressConfigSave = false;
+            }
+            SyncMenuStates();
+            return first;
         }
 
         private static void RestoreLeftoverPocketBackup()
@@ -742,22 +813,37 @@ namespace RuchnoyIlya
             trayMenu.MenuItems.Add("Настройки ИИ (Gemini + голос)", (s, e) => Dispatch(OpenAiSettings));
             trayMenu.MenuItems.Add("-");
             trayMenu.MenuItems.Add("Сказать случайную фразу", (s, e) => Dispatch(SayRandomFromAny));
+            trayMenu.MenuItems.Add("Пукнуть", (s, e) => Dispatch(TriggerAllFart));
+            trayMenu.MenuItems.Add("Поздороваться (2 Ильи)", (s, e) => Dispatch(TriggerHandshakeNow));
             trayMenu.MenuItems.Add("Запаркурить по иконкам!", (s, e) => Dispatch(TriggerAllParkour));
             trayMenu.MenuItems.Add("Сделать сальто всем!", (s, e) => Dispatch(TriggerAllBackflip));
             trayMenu.MenuItems.Add("Взять иконку в карман", (s, e) => Dispatch(TriggerStealIconAny));
-            _trayReturnIconsItem = new WinForms.MenuItem("Вытряхнуть иконки из кармана", (s, e) => Dispatch(ReturnAllPocketIcons));
+            trayMenu.MenuItems.Add("Свернуть окно в карман", (s, e) => Dispatch(TriggerStealWindowAny));
+            _trayReturnIconsItem = new WinForms.MenuItem("Вытряхнуть всё из кармана", (s, e) => Dispatch(ReturnAllPocketItems));
             trayMenu.MenuItems.Add(_trayReturnIconsItem);
             trayMenu.MenuItems.Add("-");
 
+            _trayNonstopFartItem = new WinForms.MenuItem("Пукать без остановки", (s, e) => Dispatch(ToggleNonstopFartMode))
+            {
+                Checked = NonstopFartMode
+            };
+            trayMenu.MenuItems.Add(_trayNonstopFartItem);
+
             _trayStealAutoItem = new WinForms.MenuItem("Красть иконки сам (авто)", (s, e) => Dispatch(ToggleAutoStealAll))
             {
-                Checked = true
+                Checked = AutoStealIconsEnabled
             };
             trayMenu.MenuItems.Add(_trayStealAutoItem);
 
+            _trayStealWinAutoItem = new WinForms.MenuItem("Сворачивать окна сам (авто)", (s, e) => Dispatch(ToggleAutoStealWindowsAll))
+            {
+                Checked = AutoStealWindowsEnabled
+            };
+            trayMenu.MenuItems.Add(_trayStealWinAutoItem);
+
             _trayParkourAutoItem = new WinForms.MenuItem("Паркур по иконкам (авто)", (s, e) => Dispatch(ToggleAutoParkourAll))
             {
-                Checked = true
+                Checked = AutoParkourEnabled
             };
             trayMenu.MenuItems.Add(_trayParkourAutoItem);
 
@@ -819,26 +905,38 @@ namespace RuchnoyIlya
             var win = new IlyaWindow(this, _assets, id, isFirst, nearX, nearY);
             _pets.Add(win);
             win.Show();
+            SavePetSettings();
             SyncMenuStates();
             return win;
         }
 
         public void SpawnMultiple(int count)
         {
-            for (int i = 0; i < count; i++)
+            _suppressConfigSave = true;
+            try
             {
-                if (_pets.Count >= MaxPets) break;
-                SpawnIlya(null, null);
+                for (int i = 0; i < count; i++)
+                {
+                    if (_pets.Count >= MaxPets) break;
+                    SpawnIlya(null, null);
+                }
             }
+            finally
+            {
+                _suppressConfigSave = false;
+            }
+            SavePetSettings();
+            SyncMenuStates();
         }
 
         public void RemoveIlya(IlyaWindow win)
         {
             if (_pets.Count <= 1) return;
-            win.RestorePocketIcons(true);
+            win.RestorePocketItems(true);
             _pets.Remove(win);
             win.ClosePet();
             SyncAllPocketBackups();
+            SavePetSettings();
             SyncMenuStates();
         }
 
@@ -848,11 +946,12 @@ namespace RuchnoyIlya
             {
                 int lastIdx = _pets.Count - 1;
                 var win = _pets[lastIdx];
-                win.RestorePocketIcons(true);
+                win.RestorePocketItems(true);
                 _pets.RemoveAt(lastIdx);
                 win.ClosePet();
             }
             SyncAllPocketBackups();
+            SavePetSettings();
             SyncMenuStates();
         }
 
@@ -880,6 +979,7 @@ namespace RuchnoyIlya
             ScaleFactor = scale;
             foreach (var pet in _pets)
                 pet.ApplyScale(scale);
+            SavePetSettings();
             SyncMenuStates();
         }
 
@@ -888,6 +988,7 @@ namespace RuchnoyIlya
             IsPaused = !IsPaused;
             foreach (var pet in _pets)
                 pet.SetPaused(IsPaused);
+            SavePetSettings();
             SyncMenuStates();
         }
 
@@ -896,6 +997,7 @@ namespace RuchnoyIlya
             AutoBackflipEnabled = !AutoBackflipEnabled;
             foreach (var pet in _pets)
                 pet.SetAutoBackflip(AutoBackflipEnabled);
+            SavePetSettings();
             SyncMenuStates();
         }
 
@@ -904,6 +1006,7 @@ namespace RuchnoyIlya
             AutoParkourEnabled = !AutoParkourEnabled;
             foreach (var pet in _pets)
                 pet.SetAutoParkour(AutoParkourEnabled);
+            SavePetSettings();
             SyncMenuStates();
         }
 
@@ -912,6 +1015,16 @@ namespace RuchnoyIlya
             AutoStealIconsEnabled = !AutoStealIconsEnabled;
             foreach (var pet in _pets)
                 pet.SetAutoSteal(AutoStealIconsEnabled);
+            SavePetSettings();
+            SyncMenuStates();
+        }
+
+        public void ToggleAutoStealWindowsAll()
+        {
+            AutoStealWindowsEnabled = !AutoStealWindowsEnabled;
+            foreach (var pet in _pets)
+                pet.SetAutoStealWindows(AutoStealWindowsEnabled);
+            SavePetSettings();
             SyncMenuStates();
         }
 
@@ -921,15 +1034,134 @@ namespace RuchnoyIlya
             _pets[0].TriggerStealIcon(true);
         }
 
-        public void ReturnAllPocketIcons()
+        public void TriggerAllFart()
+        {
+            for (int i = 0; i < _pets.Count; i++)
+                _pets[i].TriggerFart(i == 0);
+        }
+
+        public void ToggleNonstopFartMode()
+        {
+            SetNonstopFartMode(!NonstopFartMode);
+        }
+
+        public void SetNonstopFartMode(bool enabled)
+        {
+            NonstopFartMode = enabled;
+            if (enabled)
+                _nextNonstopFartTime = DateTime.UtcNow;
+            SavePetSettings();
+            SyncMenuStates();
+        }
+
+        public void TriggerHandshakeNow()
+        {
+            if (_pets.Count == 0) return;
+            if (_pets.Count == 1)
+                SpawnIlya(_pets[0].Left + 95, _pets[0].Top);
+            if (_pets.Count < 2) return;
+
+            IlyaWindow bestA = null, bestB = null;
+            double bestDist = double.MaxValue;
+            for (int i = 0; i < _pets.Count; i++)
+            {
+                if (_pets[i].IsBusyForHandshake()) continue;
+                for (int j = i + 1; j < _pets.Count; j++)
+                {
+                    if (_pets[j].IsBusyForHandshake()) continue;
+                    double dx = _pets[i].FeetXDip - _pets[j].FeetXDip;
+                    double dy = _pets[i].FeetYDip - _pets[j].FeetYDip;
+                    double d = dx * dx + dy * dy;
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        bestA = _pets[i];
+                        bestB = _pets[j];
+                    }
+                }
+            }
+            if (bestA != null && bestB != null)
+                StartPairHandshake(bestA, bestB);
+        }
+
+        private void OnManagerTick(object sender, EventArgs e)
+        {
+            DateTime now = DateTime.UtcNow;
+
+            if (NonstopFartMode && !IsPaused && _pets.Count > 0 && now >= _nextNonstopFartTime)
+            {
+                int soundIdx = _fartPetCursor % _pets.Count;
+                _fartPetCursor++;
+                for (int i = 0; i < _pets.Count; i++)
+                    _pets[i].TriggerFart(i == soundIdx);
+                _nextNonstopFartTime = now.AddSeconds(0.68 + _rng.NextDouble() * 0.42);
+            }
+
+            if (_pets.Count >= 2 && !IsPaused)
+            {
+                double maxDx = 165.0 * ScaleFactor + 20.0;
+                double maxDy = 60.0 * ScaleFactor + 15.0;
+
+                for (int i = 0; i < _pets.Count; i++)
+                {
+                    IlyaWindow a = _pets[i];
+                    if (!a.CanAutoHandshake()) continue;
+                    for (int j = i + 1; j < _pets.Count; j++)
+                    {
+                        IlyaWindow b = _pets[j];
+                        if (!b.CanAutoHandshake()) continue;
+
+                        if (Math.Abs(a.FeetXDip - b.FeetXDip) <= maxDx &&
+                            Math.Abs(a.FeetYDip - b.FeetYDip) <= maxDy)
+                        {
+                            string key = a.PetId < b.PetId ? (a.PetId + "_" + b.PetId) : (b.PetId + "_" + a.PetId);
+                            DateTime cooldownUntil;
+                            if (_handshakeCooldowns.TryGetValue(key, out cooldownUntil) && now < cooldownUntil)
+                                continue;
+
+                            _handshakeCooldowns[key] = now.AddSeconds(16.0);
+                            StartPairHandshake(a, b);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        private void StartPairHandshake(IlyaWindow a, IlyaWindow b)
+        {
+            string key = a.PetId < b.PetId ? (a.PetId + "_" + b.PetId) : (b.PetId + "_" + a.PetId);
+            _handshakeCooldowns[key] = DateTime.UtcNow.AddSeconds(16.0);
+
+            IlyaWindow leftPet = a.FeetXDip <= b.FeetXDip ? a : b;
+            IlyaWindow rightPet = (leftPet == a) ? b : a;
+
+            Rect work = SystemParameters.WorkArea;
+            double gap = 72.0 * ScaleFactor;
+            double midX = (leftPet.FeetXDip + rightPet.FeetXDip) * 0.5;
+            double midY = (leftPet.FeetYDip + rightPet.FeetYDip) * 0.5;
+            midX = Math.Max(work.Left + gap + 50, Math.Min(work.Right - gap - 50, midX));
+            midY = Math.Max(work.Top + 120 * ScaleFactor, Math.Min(work.Bottom - 6, midY));
+
+            leftPet.BeginHandshake(rightPet, true, midX - gap, midY, midX, midY);
+            rightPet.BeginHandshake(leftPet, false, midX + gap, midY, midX, midY);
+        }
+
+        public void TriggerStealWindowAny()
+        {
+            if (_pets.Count == 0) return;
+            _pets[0].TriggerStealWindow(true);
+        }
+
+        public void ReturnAllPocketItems()
         {
             int total = 0;
             foreach (var pet in _pets)
-                total += pet.RestorePocketIcons(false);
+                total += pet.RestorePocketItems(false);
             SyncAllPocketBackups();
             SyncMenuStates();
             if (total > 0 && _pets.Count > 0)
-                _pets[0].ShowStatusBubble("Вернул иконки: " + total + "!", 2.5);
+                _pets[0].ShowStatusBubble("Всё вернул (" + total + ")!", 2.5);
         }
 
         public void SyncAllPocketBackups()
@@ -952,6 +1184,7 @@ namespace RuchnoyIlya
             Topmost = !Topmost;
             foreach (var pet in _pets)
                 pet.Topmost = Topmost;
+            SavePetSettings();
             SyncMenuStates();
         }
 
@@ -971,10 +1204,12 @@ namespace RuchnoyIlya
             {
                 _trayReturnIconsItem.Enabled = pocketTotal > 0;
                 _trayReturnIconsItem.Text = pocketTotal > 0
-                    ? "Вытряхнуть иконки из кармана (" + pocketTotal + ")"
-                    : "Вытряхнуть иконки из кармана";
+                    ? "Вытряхнуть всё из кармана (" + pocketTotal + ")"
+                    : "Вытряхнуть всё из кармана";
             }
+            if (_trayNonstopFartItem != null) _trayNonstopFartItem.Checked = NonstopFartMode;
             if (_trayStealAutoItem != null) _trayStealAutoItem.Checked = AutoStealIconsEnabled;
+            if (_trayStealWinAutoItem != null) _trayStealWinAutoItem.Checked = AutoStealWindowsEnabled;
             if (_trayParkourAutoItem != null) _trayParkourAutoItem.Checked = AutoParkourEnabled;
             if (_trayBackflipAutoItem != null) _trayBackflipAutoItem.Checked = AutoBackflipEnabled;
             if (_trayPauseItem != null) _trayPauseItem.Checked = IsPaused;
@@ -996,6 +1231,18 @@ namespace RuchnoyIlya
         {
             if (_pets.Count == 0) return;
             _pets[0].JumpToAppWindow(winBounds);
+        }
+
+        public void SetCaptureHidden(bool hidden)
+        {
+            foreach (var pet in _pets)
+                pet.SetCaptureHidden(hidden);
+        }
+
+        public void SetAutomationPassThrough(bool enabled)
+        {
+            foreach (var pet in _pets)
+                pet.SetClickThrough(enabled);
         }
 
         public void OpenAiSettings()
@@ -1108,9 +1355,10 @@ namespace RuchnoyIlya
 
         public void ExitAll()
         {
+            SavePetSettings();
             foreach (var pet in _pets)
             {
-                pet.RestorePocketIcons(true);
+                pet.RestorePocketItems(true);
                 pet.ClosePet();
             }
             PocketBackupStore.Save(null);
@@ -1122,6 +1370,11 @@ namespace RuchnoyIlya
 
         public void Dispose()
         {
+            if (_managerTimer != null)
+            {
+                _managerTimer.Stop();
+                _managerTimer = null;
+            }
             if (_recorder != null)
             {
                 _recorder.Dispose();
@@ -1163,7 +1416,7 @@ namespace RuchnoyIlya
                 var app = new App();
                 app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
                 manager = new PetManager();
-                var first = manager.SpawnIlya(null, null);
+                var first = manager.SpawnInitialPets();
                 app.Run(first);
             }
             finally
@@ -1204,6 +1457,31 @@ namespace RuchnoyIlya
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
         [DllImport("user32.dll")]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll")]
+        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_TRANSPARENT = 0x00000020;
+
+        public void SetCaptureHidden(bool hidden)
+        {
+            Opacity = hidden ? 0.0 : 1.0;
+        }
+
+        public void SetClickThrough(bool clickThrough)
+        {
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd == IntPtr.Zero) return;
+                int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+                int next = clickThrough ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
+                if (next != ex)
+                    SetWindowLong(hwnd, GWL_EXSTYLE, next);
+            }
+            catch { }
+        }
 
         private Image _spriteImage;
         private RotateTransform _spriteRotate;
@@ -1223,7 +1501,9 @@ namespace RuchnoyIlya
         private MenuItem _ctxRemoveThisItem;
         private MenuItem _ctxRemoveExtrasItem;
         private MenuItem _ctxReturnIconsItem;
+        private MenuItem _ctxNonstopFartItem;
         private MenuItem _ctxStealAutoItem;
+        private MenuItem _ctxStealWinAutoItem;
         private MenuItem _ctxParkourAutoItem;
         private MenuItem _ctxPauseItem;
         private MenuItem _ctxBackflipAutoItem;
@@ -1239,6 +1519,7 @@ namespace RuchnoyIlya
         private DateTime _nextBackflipTime;
         private DateTime _nextParkourTime;
         private DateTime _nextStealTime;
+        private DateTime _nextStealWinTime;
         private int _walkStepIndex;
 
         private PetState _state = PetState.Idle;
@@ -1248,6 +1529,7 @@ namespace RuchnoyIlya
         private bool _autoBackflipEnabled;
         private bool _autoParkourEnabled;
         private bool _autoStealEnabled;
+        private bool _autoStealWindowsEnabled;
         private double _scaleFactor;
         private double _targetX;
         private double _targetY;
@@ -1272,9 +1554,11 @@ namespace RuchnoyIlya
         private double _pkSprintStartX;
         private double _pkSprintStartY;
 
-        // Pocket / Icon stealing & shake detection
+        // Pocket / Icon & Window stealing & shake detection
         private readonly List<PocketedIconEntry> _pocket = new List<PocketedIconEntry>();
+        private readonly List<PocketedWindowEntry> _windowPocket = new List<PocketedWindowEntry>();
         private DesktopIconTarget _stealTarget;
+        private AppWindowInfo _stealWindowTarget;
         private int _stealPhase;
         private double _stealElapsed;
         private double _shakeLastX;
@@ -1282,16 +1566,33 @@ namespace RuchnoyIlya
         private int _shakeReversals;
         private DateTime _shakeWindowStart;
 
+        // Fart & Handshake state
+        private double _fartAnimRemain;
+        private IlyaWindow _handshakePartner;
+        private bool _handshakeLeader;
+        private double _handshakeTargetX;
+        private double _handshakeTargetY;
+        private double _handshakeMidX;
+        private double _handshakeMidY;
+        private int _handshakePhase;
+        private double _handshakeElapsed;
+        private bool _handshakeClapDone;
+        private bool _handshakeSpokeDone;
+
         private bool _isMouseDown;
         private bool _isDragging;
         private Point _dragStartScreenDip;
         private Point _windowStartPos;
 
-        public int PocketCount { get { return _pocket.Count; } }
+        public int PetId { get; private set; }
+        public double FeetXDip { get { return GetFeetX(); } }
+        public double FeetYDip { get { return GetFeetY(); } }
+        public int PocketCount { get { return _pocket.Count + _windowPocket.Count; } }
         public List<PocketedIconEntry> GetPocketEntries() { return new List<PocketedIconEntry>(_pocket); }
 
         public IlyaWindow(PetManager manager, PetAssets assets, int petId, bool isFirst, double? nearX, double? nearY)
         {
+            PetId = petId;
             _manager = manager;
             _assets = assets;
             _isPrimaryWindow = isFirst;
@@ -1302,6 +1603,7 @@ namespace RuchnoyIlya
             _autoBackflipEnabled = manager.AutoBackflipEnabled;
             _autoParkourEnabled = manager.AutoParkourEnabled;
             _autoStealEnabled = manager.AutoStealIconsEnabled;
+            _autoStealWindowsEnabled = manager.AutoStealWindowsEnabled;
 
             Title = "Ручной Илья";
             WindowStyle = WindowStyle.None;
@@ -1327,6 +1629,7 @@ namespace RuchnoyIlya
             _nextBackflipTime = now.AddSeconds(isFirst ? BackflipIntervalSeconds : 2.5 + _rng.NextDouble() * 4.0);
             _nextParkourTime = now.AddSeconds(isFirst ? 7.5 : 4.0 + _rng.NextDouble() * 6.0);
             _nextStealTime = now.AddSeconds(isFirst ? 14.0 : 12.0 + _rng.NextDouble() * 14.0);
+            _nextStealWinTime = now.AddSeconds(isFirst ? 26.0 : 20.0 + _rng.NextDouble() * 18.0);
 
             _loopTimer = new DispatcherTimer(DispatcherPriority.Render);
             _loopTimer.Interval = TimeSpan.FromMilliseconds(16);
@@ -1701,6 +2004,14 @@ namespace RuchnoyIlya
             sayItem.Click += (s, e) => SayRandomPhrase();
             menu.Items.Add(sayItem);
 
+            var fartNowItem = new MenuItem { Header = "Пукнуть" };
+            fartNowItem.Click += (s, e) => TriggerFart(true);
+            menu.Items.Add(fartNowItem);
+
+            var handshakeNowItem = new MenuItem { Header = "Поздороваться с другом" };
+            handshakeNowItem.Click += (s, e) => _manager.TriggerHandshakeNow();
+            menu.Items.Add(handshakeNowItem);
+
             var phrasesMenu = new MenuItem { Header = "Выбрать фразу" };
             for (int i = 0; i < _assets.Phrases.Count; i++)
             {
@@ -1723,21 +2034,33 @@ namespace RuchnoyIlya
             stealNowItem.Click += (s, e) => TriggerStealIcon(true);
             menu.Items.Add(stealNowItem);
 
-            _ctxReturnIconsItem = new MenuItem { Header = "Вытряхнуть иконки из кармана" };
+            var stealWinNowItem = new MenuItem { Header = "Свернуть окно в карман" };
+            stealWinNowItem.Click += (s, e) => TriggerStealWindow(true);
+            menu.Items.Add(stealWinNowItem);
+
+            _ctxReturnIconsItem = new MenuItem { Header = "Вытряхнуть всё из кармана" };
             _ctxReturnIconsItem.Click += (s, e) =>
             {
-                int count = RestorePocketIcons(false);
+                int count = RestorePocketItems(false);
                 _manager.SyncAllPocketBackups();
                 _manager.SyncMenuStates();
-                if (count > 0) ShowStatusBubble("Вернул иконки: " + count + "!", 2.5);
+                if (count > 0) ShowStatusBubble("Всё вернул (" + count + ")!", 2.5);
             };
             menu.Items.Add(_ctxReturnIconsItem);
 
             menu.Items.Add(new Separator());
 
+            _ctxNonstopFartItem = new MenuItem { Header = "Пукать без остановки", IsCheckable = true };
+            _ctxNonstopFartItem.Click += (s, e) => _manager.ToggleNonstopFartMode();
+            menu.Items.Add(_ctxNonstopFartItem);
+
             _ctxStealAutoItem = new MenuItem { Header = "Красть иконки сам (авто)", IsCheckable = true };
             _ctxStealAutoItem.Click += (s, e) => _manager.ToggleAutoStealAll();
             menu.Items.Add(_ctxStealAutoItem);
+
+            _ctxStealWinAutoItem = new MenuItem { Header = "Сворачивать окна сам (авто)", IsCheckable = true };
+            _ctxStealWinAutoItem.Click += (s, e) => _manager.ToggleAutoStealWindowsAll();
+            menu.Items.Add(_ctxStealWinAutoItem);
 
             _ctxParkourAutoItem = new MenuItem { Header = "Паркур по иконкам (авто)", IsCheckable = true };
             _ctxParkourAutoItem.Click += (s, e) => _manager.ToggleAutoParkourAll();
@@ -1784,12 +2107,14 @@ namespace RuchnoyIlya
             if (_ctxRemoveExtrasItem != null) _ctxRemoveExtrasItem.IsEnabled = hasMultiple;
             if (_ctxReturnIconsItem != null)
             {
-                _ctxReturnIconsItem.IsEnabled = _pocket.Count > 0;
-                _ctxReturnIconsItem.Header = _pocket.Count > 0
-                    ? "Вытряхнуть иконки из кармана (" + _pocket.Count + ")"
-                    : "Вытряхнуть иконки из кармана";
+                _ctxReturnIconsItem.IsEnabled = PocketCount > 0;
+                _ctxReturnIconsItem.Header = PocketCount > 0
+                    ? "Вытряхнуть всё из кармана (" + PocketCount + ")"
+                    : "Вытряхнуть всё из кармана";
             }
+            if (_ctxNonstopFartItem != null) _ctxNonstopFartItem.IsChecked = _manager.NonstopFartMode;
             if (_ctxStealAutoItem != null) _ctxStealAutoItem.IsChecked = _manager.AutoStealIconsEnabled;
+            if (_ctxStealWinAutoItem != null) _ctxStealWinAutoItem.IsChecked = _manager.AutoStealWindowsEnabled;
             if (_ctxParkourAutoItem != null) _ctxParkourAutoItem.IsChecked = _manager.AutoParkourEnabled;
             if (_ctxBackflipAutoItem != null) _ctxBackflipAutoItem.IsChecked = _manager.AutoBackflipEnabled;
             if (_ctxPauseItem != null) _ctxPauseItem.IsChecked = _manager.IsPaused;
@@ -1832,6 +2157,13 @@ namespace RuchnoyIlya
             _autoStealEnabled = enabled;
             if (enabled)
                 _nextStealTime = DateTime.UtcNow.AddSeconds(10.0 + _rng.NextDouble() * 12.0);
+        }
+
+        public void SetAutoStealWindows(bool enabled)
+        {
+            _autoStealWindowsEnabled = enabled;
+            if (enabled)
+                _nextStealWinTime = DateTime.UtcNow.AddSeconds(16.0 + _rng.NextDouble() * 16.0);
         }
 
         public void SetPaused(bool paused)
@@ -1896,10 +2228,18 @@ namespace RuchnoyIlya
             if (!_isDragging && (dx * dx + dy * dy) > 36)
             {
                 _isDragging = true;
-                if (_state == PetState.Backflip || _state == PetState.Parkour || _state == PetState.StealingIcon)
+                if (_state == PetState.Handshake)
+                {
+                    var partner = _handshakePartner;
+                    CancelHandshake();
+                    if (partner != null) partner.CancelHandshake();
+                }
+                else if (_state == PetState.Backflip || _state == PetState.Parkour ||
+                    _state == PetState.StealingIcon || _state == PetState.StealingWindow)
                 {
                     _parkourRoute.Clear();
                     _stealTarget = null;
+                    _stealWindowTarget = null;
                     ResetFlipTransforms();
                     _state = _isUserPaused ? PetState.Paused : PetState.Idle;
                 }
@@ -1940,15 +2280,15 @@ namespace RuchnoyIlya
                     _shakeLastX = currentScreen.X;
                     _spriteRotate.Angle = dir * 10.0;
 
-                    if (_shakeReversals >= 3 && _pocket.Count > 0)
+                    if (_shakeReversals >= 3 && PocketCount > 0)
                     {
                         _shakeReversals = 0;
-                        int restored = RestorePocketIcons(false);
+                        int restored = RestorePocketItems(false);
                         _manager.SyncAllPocketBackups();
                         _manager.SyncMenuStates();
                         if (restored > 0)
                         {
-                            ShowStatusBubble("Ладно, ладно, вернул!", 2.5);
+                            ShowStatusBubble("Ладно, ладно, всё вернул!", 2.5);
                         }
                     }
                 }
@@ -2296,11 +2636,157 @@ namespace RuchnoyIlya
             }
         }
 
-        public int RestorePocketIcons(bool silent)
+        public void TriggerStealWindow(bool manual)
         {
-            if (_pocket.Count == 0) return 0;
+            if (_isDragging || _state == PetState.Talking || _state == PetState.Thinking ||
+                _state == PetState.SpeakingAi || _state == PetState.StealingIcon || _state == PetState.StealingWindow)
+                return;
 
-            int count = _pocket.Count;
+            if (!manual && _windowPocket.Count >= 2)
+                return;
+
+            List<AppWindowInfo> openWins = WindowTracker.GetOpenWindows(this);
+            var candidates = new List<AppWindowInfo>();
+            foreach (var w in openWins)
+            {
+                if (!w.IsMinimized && w.BoundsDip.Width >= 140 && w.BoundsDip.Height >= 90)
+                    candidates.Add(w);
+            }
+
+            if (candidates.Count == 0)
+            {
+                if (manual)
+                    ShowStatusBubble("Нет открытых окон для кармана!", 3.0);
+                _nextStealWinTime = DateTime.UtcNow.AddSeconds(24.0);
+                return;
+            }
+
+            if (_state == PetState.Backflip || _state == PetState.Parkour)
+            {
+                _parkourRoute.Clear();
+                ResetFlipTransforms();
+            }
+
+            _stealWindowTarget = candidates[_rng.Next(candidates.Count)];
+            _stealPhase = 0;
+            _stealElapsed = 0;
+            _state = PetState.StealingWindow;
+            _lastAnimTime = DateTime.UtcNow;
+            _walkStepIndex = 0;
+        }
+
+        private void UpdateStealWindow(double dt, DateTime now)
+        {
+            if (_stealWindowTarget == null)
+            {
+                _state = _isUserPaused ? PetState.Paused : PetState.Idle;
+                return;
+            }
+
+            _stealElapsed += dt;
+
+            if (_stealPhase == 0)
+            {
+                Rect wb = _stealWindowTarget.BoundsDip;
+                Rect work = SystemParameters.WorkArea;
+                double goalFeetX = Math.Max(work.Left + 50, Math.Min(work.Right - 50, wb.Left + wb.Width * 0.5));
+                double goalFeetY = Math.Max(work.Top + 40, Math.Min(work.Bottom - 8, wb.Top + 28));
+                double targetLeft = LeftForFeetX(goalFeetX);
+                double targetTop = TopForFeetY(goalFeetY);
+
+                double dx = targetLeft - Left;
+                double dy = targetTop - Top;
+                double dist = Math.Sqrt(dx * dx + dy * dy);
+                double speed = 260.0;
+
+                if (dist <= speed * dt + 5.0 || _stealElapsed > 3.5)
+                {
+                    Left = targetLeft;
+                    Top = targetTop;
+                    ClampToWorkArea();
+                    _stealPhase = 1;
+                    _stealElapsed = 0;
+                    _spriteImage.Source = _assets.Sprites["bf_crouch"];
+                    _spriteRotate.Angle = 0;
+                    _spriteBounce.Y = 0;
+                    return;
+                }
+
+                Left += (dx / dist) * speed * dt;
+                Top += (dy / dist) * speed * dt;
+                _facingRight = (dx >= 0);
+                _spriteFlip.ScaleX = _facingRight ? 1 : -1;
+
+                if ((now - _lastAnimTime).TotalMilliseconds >= 95)
+                {
+                    _lastAnimTime = now;
+                    _walkStepIndex = (_walkStepIndex + 1) % 3;
+                    if (_walkStepIndex == 0) { _spriteImage.Source = _assets.Sprites["pk_sprint"]; _spriteBounce.Y = -2; _spriteRotate.Angle = 4; }
+                    else if (_walkStepIndex == 1) { _spriteImage.Source = _assets.Sprites["walk_c1"]; _spriteBounce.Y = 1; _spriteRotate.Angle = 3; }
+                    else { _spriteImage.Source = _assets.Sprites["walk_c2"]; _spriteBounce.Y = 1; _spriteRotate.Angle = 3; }
+                }
+                return;
+            }
+
+            if (_stealPhase == 1)
+            {
+                _spriteImage.Source = _assets.Sprites["bf_crouch"];
+                if (_stealElapsed >= 0.16)
+                {
+                    BitmapSource thumb = DesktopShellHelper.CaptureWindowThumbnail(_stealWindowTarget.BoundsPx);
+                    bool wasMax;
+                    bool minimized = DesktopShellHelper.MinimizeWindowToPocket(_stealWindowTarget.Handle, out wasMax);
+                    if (minimized)
+                    {
+                        double winCx = _stealWindowTarget.BoundsDip.Left + _stealWindowTarget.BoundsDip.Width * 0.5;
+                        double winCy = _stealWindowTarget.BoundsDip.Top + _stealWindowTarget.BoundsDip.Height * 0.35;
+                        double pocketX = GetFeetX();
+                        double pocketY = GetFeetY() - 180.0 * _scaleFactor;
+
+                        if (thumb != null)
+                        {
+                            var fly = new FlyingIconWindow(thumb, winCx, winCy, pocketX, pocketY, true);
+                            fly.Show();
+                        }
+
+                        _windowPocket.Add(new PocketedWindowEntry
+                        {
+                            Handle = _stealWindowTarget.Handle,
+                            Title = _stealWindowTarget.Title,
+                            BoundsDip = _stealWindowTarget.BoundsDip,
+                            WasMaximized = wasMax,
+                            Thumbnail = thumb
+                        });
+                        UpdatePocketBadge();
+                        _manager.SyncMenuStates();
+                    }
+
+                    _stealPhase = 2;
+                    _stealElapsed = 0;
+                    _spriteImage.Source = _assets.Sprites["pk_land"];
+                }
+                return;
+            }
+
+            _spriteImage.Source = _assets.Sprites["pk_land"];
+            if (_stealElapsed >= 0.25)
+            {
+                _stealWindowTarget = null;
+                _spriteRotate.Angle = 0;
+                _spriteBounce.Y = 0;
+                _nextStealWinTime = now.AddSeconds(28.0 + _rng.NextDouble() * 20.0);
+                _nextBackflipTime = now.AddSeconds(BackflipIntervalSeconds);
+                _state = _isUserPaused ? PetState.Paused : PetState.Idle;
+                _spriteImage.Source = _assets.Sprites["idle"];
+                _stateUntilTime = now.AddSeconds(1.0 + _rng.NextDouble());
+            }
+        }
+
+        public int RestorePocketItems(bool silent)
+        {
+            if (_pocket.Count == 0 && _windowPocket.Count == 0) return 0;
+
+            int count = _pocket.Count + _windowPocket.Count;
             double pocketX = GetFeetX();
             double pocketY = GetFeetY() - 180.0 * _scaleFactor;
 
@@ -2328,7 +2814,24 @@ namespace RuchnoyIlya
                 catch { }
             }
 
+            foreach (var wItem in _windowPocket)
+            {
+                try
+                {
+                    bool restored = DesktopShellHelper.RestoreWindowFromPocket(wItem.Handle, wItem.WasMaximized);
+                    if (restored && !silent && wItem.Thumbnail != null)
+                    {
+                        double wx = wItem.BoundsDip.Left + wItem.BoundsDip.Width * 0.5;
+                        double wy = wItem.BoundsDip.Top + wItem.BoundsDip.Height * 0.35;
+                        var fly = new FlyingIconWindow(wItem.Thumbnail, pocketX, pocketY, wx, wy, false);
+                        fly.Show();
+                    }
+                }
+                catch { }
+            }
+
             _pocket.Clear();
+            _windowPocket.Clear();
             UpdatePocketBadge();
             return count;
         }
@@ -2336,9 +2839,10 @@ namespace RuchnoyIlya
         private void UpdatePocketBadge()
         {
             if (_pocketBadge == null || _pocketBadgeText == null) return;
-            if (_pocket.Count > 0)
+            int total = PocketCount;
+            if (total > 0)
             {
-                _pocketBadgeText.Text = "🎒 " + _pocket.Count;
+                _pocketBadgeText.Text = "🎒 " + total;
                 _pocketBadge.Visibility = Visibility.Visible;
             }
             else
@@ -2820,10 +3324,183 @@ namespace RuchnoyIlya
             var fadeOut = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(250));
             fadeOut.Completed += (s, e) =>
             {
-                if (_state != PetState.Talking)
+                if (_state != PetState.Talking && _state != PetState.Handshake)
                     _bubbleContainer.Visibility = Visibility.Hidden;
             };
             _bubbleContainer.BeginAnimation(OpacityProperty, fadeOut);
+        }
+
+        public void TriggerFart(bool playSound)
+        {
+            if (_isDragging || _state == PetState.Backflip || _state == PetState.Parkour || _state == PetState.Handshake)
+                return;
+
+            _fartAnimRemain = 0.28;
+            if (playSound && _assets.FartSounds.Count > 0)
+            {
+                int idx = _rng.Next(_assets.FartSounds.Count);
+                _assets.PlayVoiceAsync(_assets.FartSounds[idx]);
+            }
+
+            double dirSign = _facingRight ? -1.0 : 1.0;
+            double puffX = GetFeetX() + (_facingRight ? -24.0 : 24.0) * _scaleFactor;
+            double puffY = GetFeetY() - 155.0 * _scaleFactor;
+            try
+            {
+                var cloud = new FartCloudWindow(puffX, puffY, dirSign, _scaleFactor);
+                cloud.Show();
+            }
+            catch { }
+        }
+
+        public bool CanAutoHandshake()
+        {
+            return !_isDragging && !_isUserPaused && (_state == PetState.Idle || _state == PetState.Walking);
+        }
+
+        public bool IsBusyForHandshake()
+        {
+            return _isDragging || _state == PetState.Thinking || _state == PetState.SpeakingAi || _state == PetState.Handshake;
+        }
+
+        public void BeginHandshake(IlyaWindow partner, bool isLeader, double targetFeetX, double targetFeetY, double midX, double midY)
+        {
+            HideThoughtCloud();
+            HideSpeechBubble();
+            _parkourRoute.Clear();
+            _stealTarget = null;
+            _stealWindowTarget = null;
+            ResetFlipTransforms();
+
+            _handshakePartner = partner;
+            _handshakeLeader = isLeader;
+            _handshakeTargetX = LeftForFeetX(targetFeetX);
+            _handshakeTargetY = TopForFeetY(targetFeetY);
+            _handshakeMidX = midX;
+            _handshakeMidY = midY;
+            _handshakePhase = 0;
+            _handshakeElapsed = 0;
+            _handshakeClapDone = false;
+            _handshakeSpokeDone = false;
+            _state = PetState.Handshake;
+            _lastAnimTime = DateTime.UtcNow;
+            _walkStepIndex = 0;
+        }
+
+        public void CancelHandshake()
+        {
+            if (_state != PetState.Handshake) return;
+            _handshakePartner = null;
+            ResetFlipTransforms();
+            _state = _isUserPaused ? PetState.Paused : PetState.Idle;
+            _spriteImage.Source = _assets.Sprites["idle"];
+            _spriteFlip.ScaleX = _facingRight ? 1 : -1;
+            HideSpeechBubble();
+            _stateUntilTime = DateTime.UtcNow.AddSeconds(0.8);
+        }
+
+        private void UpdateHandshake(double dt, DateTime now)
+        {
+            if (_handshakePartner == null || !_handshakePartner.IsLoaded)
+            {
+                CancelHandshake();
+                return;
+            }
+
+            _handshakeElapsed += dt;
+
+            if (_handshakePhase == 0)
+            {
+                double dx = _handshakeTargetX - Left;
+                double dy = _handshakeTargetY - Top;
+                double dist = Math.Sqrt(dx * dx + dy * dy);
+                double speed = 280.0;
+
+                if (dist <= speed * dt + 4.0 || _handshakeElapsed >= 0.45)
+                {
+                    Left = _handshakeTargetX;
+                    Top = _handshakeTargetY;
+                    ClampToWorkArea();
+                    _facingRight = _handshakeLeader;
+                    _spriteFlip.ScaleX = _facingRight ? 1 : -1;
+                    _spriteImage.Source = _assets.Sprites["handshake"];
+                    _spriteRotate.Angle = 0;
+                    _spriteBounce.Y = 0;
+                    _handshakePhase = 1;
+                    _handshakeElapsed = 0;
+                    return;
+                }
+
+                Left += (dx / dist) * speed * dt;
+                Top += (dy / dist) * speed * dt;
+                _facingRight = (dx >= 0);
+                _spriteFlip.ScaleX = _facingRight ? 1 : -1;
+
+                if ((now - _lastAnimTime).TotalMilliseconds >= 100)
+                {
+                    _lastAnimTime = now;
+                    _walkStepIndex = (_walkStepIndex + 1) % 4;
+                    ApplyWalkFrame(_walkStepIndex);
+                }
+                return;
+            }
+
+            _facingRight = _handshakeLeader;
+            _spriteFlip.ScaleX = _facingRight ? 1 : -1;
+            _spriteImage.Source = _assets.Sprites["handshake"];
+            _spriteBounce.Y = (_handshakeElapsed >= 0.14 && _handshakeElapsed <= 0.72)
+                ? Math.Sin((_handshakeElapsed - 0.14) * 26.0) * 3.0
+                : 0.0;
+
+            if (!_handshakeClapDone && _handshakeElapsed >= 0.16)
+            {
+                _handshakeClapDone = true;
+                if (_handshakeLeader)
+                {
+                    _assets.PlayVoiceAsync(_assets.ClapSound);
+                    try
+                    {
+                        var burst = new ClapBurstWindow(_handshakeMidX, _handshakeMidY - 265.0 * _scaleFactor, _scaleFactor);
+                        burst.Show();
+                    }
+                    catch { }
+                }
+            }
+
+            if (!_handshakeSpokeDone && _handshakeElapsed >= 0.44)
+            {
+                _handshakeSpokeDone = true;
+                _bubbleTextBlock.Text = "привет братанчик";
+                ShowSpeechBubble();
+                if (_handshakeLeader)
+                    _assets.PlayVoiceAsync(_assets.BratanchikVoice);
+            }
+
+            if (_handshakeElapsed >= 2.05)
+            {
+                bool walkAwayRight = !_handshakeLeader;
+                _handshakePartner = null;
+                ResetFlipTransforms();
+
+                Rect work = SystemParameters.WorkArea;
+                double winW = GetWindowWidth();
+                double step = 120.0 + _rng.NextDouble() * 90.0;
+                double minX = work.Left - SidePad + 8;
+                double maxX = Math.Max(minX, work.Right - winW + SidePad - 8);
+                _targetX = Math.Max(minX, Math.Min(maxX, Left + (walkAwayRight ? step : -step)));
+                _targetY = Top;
+
+                _state = _isUserPaused ? PetState.Paused : PetState.Walking;
+                _facingRight = (_targetX >= Left);
+                _spriteFlip.ScaleX = _facingRight ? 1 : -1;
+                if (_isUserPaused)
+                    _spriteImage.Source = _assets.Sprites["idle"];
+                else
+                    ApplyWalkFrame(0);
+                HideSpeechBubble();
+                _nextBackflipTime = now.AddSeconds(BackflipIntervalSeconds);
+                _nextParkourTime = now.AddSeconds(6.0);
+            }
         }
 
         private void PickNextWalkTarget()
@@ -2995,9 +3672,27 @@ namespace RuchnoyIlya
 
             if (_isDragging) return;
 
+            if (_fartAnimRemain > 0)
+            {
+                _fartAnimRemain -= dt;
+                if (_fartAnimRemain < 0) _fartAnimRemain = 0;
+            }
+
+            if (_state == PetState.Handshake)
+            {
+                UpdateHandshake(dt, now);
+                return;
+            }
+
             if (_state == PetState.StealingIcon)
             {
                 UpdateStealIcon(dt, now);
+                return;
+            }
+
+            if (_state == PetState.StealingWindow)
+            {
+                UpdateStealWindow(dt, now);
                 return;
             }
 
@@ -3063,16 +3758,17 @@ namespace RuchnoyIlya
                     return;
             }
 
+            if (!_isUserPaused && _autoStealWindowsEnabled && _windowPocket.Count < 2 && now >= _nextStealWinTime)
+            {
+                TriggerStealWindow(false);
+                if (_state == PetState.StealingWindow)
+                    return;
+            }
+
             if (!_isUserPaused && _autoParkourEnabled && now >= _nextParkourTime)
             {
                 TriggerParkour();
-                if (_state == PetState.StealingIcon)
-            {
-                UpdateStealIcon(dt, now);
-                return;
-            }
-
-            if (_state == PetState.Parkour)
+                if (_state == PetState.Parkour)
                     return;
             }
 
@@ -3082,15 +3778,23 @@ namespace RuchnoyIlya
                 return;
             }
 
+            double fSin = _fartAnimRemain > 0 ? Math.Sin((_fartAnimRemain / 0.28) * Math.PI) : 0.0;
+            double fBounce = -fSin * 6.0;
+            double fTilt = (_facingRight ? 8.0 : -8.0) * fSin;
+
             if (_isUserPaused || _state == PetState.Paused)
+            {
+                _spriteBounce.Y = fBounce;
+                _spriteRotate.Angle = fTilt;
                 return;
+            }
 
             if (_state == PetState.Idle)
             {
                 _currentBounceY += (0.0 - _currentBounceY) * Math.Min(1.0, dt * 14.0);
                 _currentTilt += (0.0 - _currentTilt) * Math.Min(1.0, dt * 14.0);
-                _spriteBounce.Y = _currentBounceY;
-                _spriteRotate.Angle = _currentTilt;
+                _spriteBounce.Y = _currentBounceY + fBounce;
+                _spriteRotate.Angle = _currentTilt + fTilt;
 
                 if (now >= _stateUntilTime)
                 {
@@ -3133,8 +3837,8 @@ namespace RuchnoyIlya
                 double lerp = Math.Min(1.0, dt * 16.0);
                 _currentBounceY += (_targetBounceY - _currentBounceY) * lerp;
                 _currentTilt += (_targetTilt - _currentTilt) * lerp;
-                _spriteBounce.Y = _currentBounceY;
-                _spriteRotate.Angle = _currentTilt;
+                _spriteBounce.Y = _currentBounceY + fBounce;
+                _spriteRotate.Angle = _currentTilt + fTilt;
             }
         }
 
